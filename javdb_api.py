@@ -397,7 +397,7 @@ class JavdbAPI:
         """
         response = self.get(f'/v/{video_id}')
         soup = BeautifulSoup(response.text, 'lxml')
-        if not soup.select_one('.video-detail, .video-meta-panel'):
+        if not soup.select_one('.video-detail, .video-meta-panel, .panel-block'):
             raise PageStructureError('JAVDB: 详情页面结构异常，无法解析影片')
         
         title = self._extract_title(soup)

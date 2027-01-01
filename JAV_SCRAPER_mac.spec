@@ -8,10 +8,31 @@ APP_VERSION = re.search(
     open('config.py', encoding='utf-8').read()
 ).group(1)
 
-datas = [('third_party_config.json', '.'), ('cookies.json', '.'), ('lib', 'lib'), ('gui', 'gui'), ('player', 'player')]
+datas = [
+    ('third_party_config.json', '.'),
+    ('gui/icon.png', 'gui'),
+    ('lib/tags_database.enc', 'lib'),
+    ('player', 'player'),
+]
 binaries = []
-# flask 由 player_service 动态加载（importlib），静态分析发现不了，必须显式声明
-hiddenimports = ['flask']
+# 显式声明动态/延迟导入的内部与第三方模块，避免 PyInstaller 静态分析遗漏
+hiddenimports = [
+    'flask',
+    'werkzeug.serving',
+    'lib.adapter_factory',
+    'lib.base_adapter',
+    'lib.javdb_adapter',
+    'lib.javbus_adapter',
+    'lib.jav321_adapter',
+    'lib.scrape_errors',
+    'lib.rate_limiter',
+    'lib.updater',
+    'lib.nfo_generator',
+    'gui.update_dialog',
+    'gui.settings_dialog',
+    'gui.macos_accessibility',
+    'gui.player_service',
+]
 tmp_ret = collect_all('curl_cffi')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
@@ -25,7 +46,11 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.Qt3DCore',
+        'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.QtMultimedia', 'PySide6.QtCharts',
+        'tkinter',
+    ],
     noarchive=False,
     optimize=0,
 )
@@ -40,7 +65,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -54,7 +79,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='JAV SCRAPER',
 )

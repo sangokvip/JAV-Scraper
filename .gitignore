@@ -46,6 +46,8 @@ logs/
 # 临时文件
 temp_*.json
 *.tmp
+*.bak
+.pytest_cache/
 
 # 配置文件（包含敏感信息）
 cookies.json
@@ -64,3 +66,5 @@ icon.icns
 icon.ico
 version_info.txt
 *.zip
+*.dmg
+dmg_temp/

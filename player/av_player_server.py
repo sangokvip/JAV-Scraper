@@ -8,6 +8,7 @@ from flask import Flask, request, Response, jsonify, send_from_directory
 from curl_cffi import requests as cffi_requests
 from urllib.parse import urlparse
 import ipaddress
+import socket
 import threading
 import re
 import os
@@ -24,32 +25,64 @@ PROXY = None
 ALLOWED_HOST_SUFFIXES = (
     'surrit.com', 'missav.ai', 'missav.ws', 'missav.com', 'jable.tv',
 )
+_SOURCE_DOMAINS = {
+    'missav': {'missav.ai', 'missav.ws', 'missav.com'},
+    'jable': {'jable.tv'},
+}
+_HOSTNAME_RE = re.compile(
+    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+)
+_AVID_RE = re.compile(r'^[A-Za-z0-9_-]{2,40}$')
+
 # 动态白名单：提取器解析页面时发现的视频 CDN 域名（如 jable 的第三方 CDN）。
 # 只有服务端提取流程注册过的域名才可被代理，浏览器无法自行扩充。
 _dynamic_hosts = set()
 _dynamic_hosts_lock = threading.Lock()
 
 
+def _is_public_hostname(host: str) -> bool:
+    """校验纯合法公网域名：禁止 URL 特殊字符、IP 直连、本机/内网域名及解析到私有/回环 IP。"""
+    if not host or not isinstance(host, str):
+        return False
+    host = host.lower().rstrip('.')
+    if not _HOSTNAME_RE.match(host):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    if host == 'localhost' or host.endswith('.local') or host.endswith('.internal'):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            addr = info[4][0]
+            ip_obj = ipaddress.ip_address(addr.split('%', 1)[0])
+            if not ip_obj.is_global:
+                return False
+    except OSError:
+        # 代理环境下本机 DNS 可能无法直连解析被墙域名，仅拒绝明确解析为非公网 IP 的域名
+        pass
+    return True
+
+
 def _register_proxy_host(url: str):
-    """将提取器发现的流媒体 URL 域名加入动态白名单"""
-    host = urlparse(url).hostname
-    if host:
+    """将提取器发现的合法公网流媒体 URL 域名加入动态白名单"""
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https'):
+        return
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if _is_public_hostname(host):
         with _dynamic_hosts_lock:
-            _dynamic_hosts.add(host.lower())
+            _dynamic_hosts.add(host)
 
 
 def _host_allowed(host: str) -> bool:
-    """代理目标校验：拒绝 IP 直连/本机/内网，只允许白名单域名"""
-    if not host:
+    """代理目标校验：拒绝非法字符/IP直连/内网，只允许白名单域名"""
+    if not _is_public_hostname(host):
         return False
     host = host.lower().rstrip('.')
-    try:
-        ipaddress.ip_address(host)
-        return False  # 一律拒绝 IP 直连，杜绝内网/云元数据探测
-    except ValueError:
-        pass
-    if host == 'localhost' or host.endswith('.local'):
-        return False
     if any(host == s or host.endswith('.' + s) for s in ALLOWED_HOST_SUFFIXES):
         return True
     with _dynamic_hosts_lock:
@@ -185,11 +218,16 @@ def extract_from_jable(avid: str, domain: str = 'jable.tv'):
     m3u8_url = match.group(1)
     
     try:
-        from urllib.parse import urlparse, parse_qs
+        from urllib.parse import urlparse
         import base64
         parsed = urlparse(m3u8_url)
-        
-        m3u8_resp = cffi_requests.get(m3u8_url, headers=headers, timeout=10, impersonate="chrome120")
+        if parsed.scheme not in ('http', 'https') or not _is_public_hostname(parsed.hostname or ''):
+            return None, "非法视频流地址"
+
+        m3u8_resp = cffi_requests.get(
+            m3u8_url, headers=headers, timeout=10,
+            impersonate="chrome120", allow_redirects=False
+        )
         if m3u8_resp.status_code != 200:
             return None, "无法获取 m3u8 内容"
         
@@ -237,14 +275,21 @@ def index():
 @app.route('/api/extract/<avid>')
 def extract_m3u8(avid):
     """提取 m3u8 链接"""
-    avid = avid.upper()
-    source = request.args.get('source', 'missav')
-    
+    avid = (avid or '').strip().upper()
+    if not _AVID_RE.match(avid):
+        return jsonify({'error': '非法的番号格式'}), 400
+    source = (request.args.get('source', 'missav') or 'missav').strip().lower()
+    if source not in _SOURCE_DOMAINS:
+        return jsonify({'error': '不支持的数据源'}), 400
+
+    default_domain = 'jable.tv' if source == 'jable' else 'missav.ai'
+    domain = (request.args.get('domain', default_domain) or default_domain).strip().lower()
+    if domain not in _SOURCE_DOMAINS[source]:
+        return jsonify({'error': '不支持的数据源域名'}), 400
+
     if source == 'jable':
-        domain = request.args.get('domain', 'jable.tv')
         result, error = extract_from_jable(avid, domain)
     else:
-        domain = request.args.get('domain', 'missav.ai')
         result, error = extract_from_missav(avid, domain)
     
     if error:
@@ -278,6 +323,9 @@ def proxy_request(domain, path):
     target_url = f"https://{domain}/{path}"
     if query_string:
         target_url += f"?{query_string}"
+    parsed_target = urlparse(target_url)
+    if parsed_target.scheme != 'https' or (parsed_target.hostname or '').lower() != domain.lower().rstrip('.'):
+        return Response('Domain not allowed', status=403)
 
     referer = request.headers.get('Referer', '')
     origin = None
@@ -297,7 +345,8 @@ def proxy_request(domain, path):
             headers=headers,
             proxies={'http': PROXY, 'https': PROXY} if PROXY else None,
             timeout=30,
-            impersonate="chrome120"
+            impersonate="chrome120",
+            allow_redirects=False
         )
         
         content = resp.content
@@ -338,8 +387,8 @@ def proxy_request(domain, path):
         
         return response
         
-    except Exception as e:
-        return Response(f'Proxy error: {str(e)}', status=500)
+    except Exception:
+        return Response('Proxy error', status=500)
 
 
 @app.route('/proxy2', methods=['GET', 'POST'])
@@ -396,7 +445,8 @@ def proxy_request2():
             headers=headers,
             proxies={'http': PROXY, 'https': PROXY} if PROXY else None,
             timeout=30,
-            impersonate="chrome120"
+            impersonate="chrome120",
+            allow_redirects=False
         )
         
         content = resp.content
@@ -451,8 +501,8 @@ def proxy_request2():
         
         return response
         
-    except Exception as e:
-        return Response(f'Proxy error: {str(e)}', status=500)
+    except Exception:
+        return Response('Proxy error', status=500)
 
 
 if __name__ == '__main__':

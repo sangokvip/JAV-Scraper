@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup
 from utils import url_ext
 from .base_adapter import BaseAdapter
 from .platform import Platform
+from lib.scrape_errors import ScrapeError, PageStructureError, validate_page
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -49,52 +50,29 @@ class Jav321Adapter(BaseAdapter):
         """返回平台类型"""
         return self.platform
 
-    def _request_get(self, url: str, timeout: int = 6) -> Optional[requests.Response]:
-        """带代理降级容灾的 GET 请求"""
-        # 1. 尝试使用代理
-        if self.proxies:
-            try:
-                r = self.http.get(url, headers=self.headers, proxies=self.proxies, timeout=timeout, allow_redirects=True)
-                if r.status_code == 200:
-                    return r
-                # 服务端明确返回了 HTTP 错误（404/403 等）——不是网络问题，
-                # 直连重发只会对目标站造成双倍请求，直接放弃
-                log.info(f"[JAV321 GET] 代理请求返回 HTTP {r.status_code}: {url}")
-                return None
-            except Exception as e:
-                log.error(f"[JAV321 GET] 代理请求异常: {e}，正在尝试无代理直连...")
-
-        # 2. 尝试无代理直连（无代理配置，或代理网络异常时）
+    def _request(self, method, url, timeout=6, **kwargs):
+        from lib.rate_limiter import get_limiter
+        import config
+        limiter = get_limiter('jav321', config.JAVDB.get('rate_limit_interval', 1.0))
+        limiter.acquire()
+        # 严格尊重用户代理设置，代理失败时不静默回退直连以防泄露真实 IP
         try:
-            r = self.http.get(url, headers=self.headers, timeout=timeout, allow_redirects=True)
-            if r.status_code == 200:
-                return r
-            log.info(f"[JAV321 GET] 直连请求返回 HTTP {r.status_code}: {url}")
-        except Exception as e:
-            log.error(f"[JAV321 GET] 直连请求异常: {e}")
-        return None
+            self.http.trust_env = self.proxies is None
+            r = self.http.request(method, url, headers=self.headers,
+                                  proxies=self.proxies, timeout=timeout,
+                                  allow_redirects=True, **kwargs)
+            validate_page(r, 'JAV321')
+            return None if r.status_code == 404 else r
+        except ScrapeError:
+            raise
+        except requests.RequestException as error:
+            raise ScrapeError(f'JAV321: 网络请求失败 ({error})') from error
 
-    def _request_post(self, url: str, data: dict, timeout: int = 6) -> Optional[requests.Response]:
-        """带代理降级容灾的 POST 请求"""
-        # 1. 尝试使用代理
-        if self.proxies:
-            try:
-                r = self.http.post(url, headers=self.headers, data=data, proxies=self.proxies, timeout=timeout, allow_redirects=True)
-                if r.status_code == 200:
-                    return r
-                log.info(f"[JAV321 POST] 代理请求返回 HTTP {r.status_code}: {url}")
-                return None
-            except Exception as e:
-                log.error(f"[JAV321 POST] 代理请求异常: {e}，正在尝试无代理直连...")
-        
-        # 2. 尝试无代理直连
-        try:
-            r = self.http.post(url, headers=self.headers, data=data, timeout=timeout, allow_redirects=True)
-            if r.status_code == 200:
-                return r
-        except Exception as e:
-            log.error(f"[JAV321 POST] 直连请求异常: {e}")
-        return None
+    def _request_get(self, url, timeout=6):
+        return self._request('GET', url, timeout)
+
+    def _request_post(self, url, data, timeout=6):
+        return self._request('POST', url, timeout, data=data)
 
     def _parse_html(self, html: str, final_url: str, fallback_code: str) -> Optional[Dict[str, Any]]:
         """解析 JAV321 HTML 页面内容"""
@@ -103,8 +81,9 @@ class Jav321Adapter(BaseAdapter):
         h3 = soup.find("h3")
         title = h3.text.strip() if h3 else ""
         if not title:
-            # 页面不含标题，解析失败
-            return None
+            if any(marker in soup.get_text() for marker in ('該当する情報は見つかりません', '見つかりませんでした', 'No results')):
+                return None
+            raise PageStructureError('JAV321: 页面结构异常，无法解析影片详情')
         
         video_id = final_url.rstrip("/").split("/")[-1]
         
@@ -191,12 +170,20 @@ class Jav321Adapter(BaseAdapter):
                     cover_url = normalize_url(src, self.base_url)
                     break
         
-        # 提取磁力链接
+        # 提取磁力链接（统一为字典结构，避免 GUI 渲染时 str.get 崩溃）
         magnets = []
+        seen_magnets = set()
         for a in soup.find_all("a"):
             href = a.get("href", "")
-            if href.startswith("magnet:"):
-                magnets.append(href)
+            if href.startswith("magnet:") and href not in seen_magnets:
+                seen_magnets.add(href)
+                magnets.append({
+                    "magnet": href,
+                    "link": href,
+                    "size": "",
+                    "size_text": "",
+                    "share_date": "",
+                })
 
         # 提取预览视频
         preview_video = ""
@@ -232,6 +219,12 @@ class Jav321Adapter(BaseAdapter):
         if not r:
             return None
         
+        if '/video/' not in r.url:
+            soup = BeautifulSoup(r.text, 'lxml')
+            if soup.select_one('input[name="sn"]'):
+                # 正常搜索页未跳转至影片详情，表示没有匹配。
+                return None
+            raise PageStructureError('JAV321: 未返回正常搜索或详情页面')
         return self._parse_html(r.text, r.url, code)
 
     def get_video_detail(self, video_id: str) -> Optional[Dict[str, Any]]:
@@ -291,29 +284,18 @@ class Jav321Adapter(BaseAdapter):
         success_count = 0
         
         def download_single(idx: int, img_url: str) -> bool:
-            # 同样实施下载代理容灾
+            # 每个子线程独立短会话，避免多线程共用非线程安全的 curl_cffi.Session
             try:
-                headers = {"User-Agent": self.headers["User-Agent"]}
-                if self.proxies:
-                    try:
-                        r = self.http.get(img_url, headers=headers, proxies=self.proxies, timeout=10)
-                        if r.status_code == 200:
-                            ext = url_ext(img_url)
-                            file_path = video_dir / f"{idx:03d}.{ext}"
-                            with open(file_path, 'wb') as f:
-                                f.write(r.content)
-                            return True
-                    except Exception:
-                        pass # 代理下载失败， fallback 到直连下载
-                
-                # 直连下载
-                r = self.http.get(img_url, headers=headers, timeout=10)
-                if r.status_code == 200:
-                    ext = url_ext(img_url)
-                    file_path = video_dir / f"{idx:03d}.{ext}"
-                    with open(file_path, 'wb') as f:
-                        f.write(r.content)
-                    return True
+                headers = {"User-Agent": self.headers["User-Agent"], "Referer": f"{self.base_url}/"}
+                with requests.Session() as sess:
+                    sess.trust_env = self.proxies is None
+                    r = sess.get(img_url, headers=headers, proxies=self.proxies, timeout=10)
+                    if r.status_code == 200 and 'text/html' not in r.headers.get('Content-Type', '').lower():
+                        ext = url_ext(img_url)
+                        file_path = video_dir / f"{idx:03d}.{ext}"
+                        with open(file_path, 'wb') as f:
+                            f.write(r.content)
+                        return True
             except Exception as e:
                 log.error(f"[JAV321 Download] 下载图片失败 {img_url}: {e}")
             return False

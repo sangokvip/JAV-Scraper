@@ -26,35 +26,40 @@ def _format_carib(m: re.Match) -> str:
     return f"{m.group(1)}{sep}{m.group(2)}"
 
 
+# 使用非字母数字边界替代 \b，防止下划线 '_' 吞掉词边界（如 site_WAAA-705.mp4）
+_LB = r'(?<![A-Za-z0-9])'
+_RB = r'(?![A-Za-z0-9])'
+
 # (规则名, 编译正则, 格式化函数)。顺序即优先级。
 RULES = [
-    ("fc2", re.compile(r'(?i)\bfc2[-_]?(?:ppv[-_]?)?(\d{5,8})\b'),
+    ("fc2", re.compile(rf'(?i){_LB}fc2[-_]?(?:ppv[-_]?)?(\d{{5,8}}){_RB}'),
      lambda m: f"FC2-PPV-{m.group(1)}"),
-    ("heydouga", re.compile(r'(?i)\bheydouga[-_]?(\d{4})[-_](\d{3,4})\b'),
+    ("heydouga", re.compile(rf'(?i){_LB}heydouga[-_]?(\d{{4}})[-_](\d{{3,4}}){_RB}'),
      lambda m: f"HEYDOUGA-{m.group(1)}-{m.group(2)}"),
-    ("t28", re.compile(r'(?i)\bt28[-_]?(\d{3,4})\b'),
+    ("t28", re.compile(rf'(?i){_LB}t28[-_]?(\d{{3,4}}){_RB}'),
      lambda m: f"T28-{m.group(1)}"),
     # Tokyo-Hot（n1234/k1234）：格式过短易误伤，只认文件名开头
-    ("tokyo_hot", re.compile(r'(?i)^([nk])(\d{4})\b'),
+    ("tokyo_hot", re.compile(rf'(?i)^([nk])(\d{{4}}){_RB}'),
      lambda m: f"{m.group(1).lower()}{m.group(2)}"),
     # 数字前缀素人系（259LUXU-1234 / 300MIUM-123 / 200GANA-2156）
-    ("amateur", re.compile(r'(?i)\b(\d{3})([a-z]{2,6})[-_]?(\d{3,5})\b'),
+    ("amateur", re.compile(rf'(?i){_LB}(\d{{3}})([a-z]{{2,6}})[-_]?(\d{{3,5}}){_RB}'),
      lambda m: f"{m.group(1)}{m.group(2).upper()}-{m.group(3)}"),
     # 加勒比/一本道/天然むすめ（MMDDYY-NNN / MMDDYY_NNN）
-    ("carib_1pon", re.compile(r'\b(\d{6})[-_](\d{2,4})\b'), _format_carib),
+    ("carib_1pon", re.compile(rf'{_LB}(\d{{6}})[-_](\d{{2,4}}){_RB}'), _format_carib),
     # 标准 字母-数字
-    ("standard", re.compile(r'(?i)\b([a-z]{2,6})[-_]?(\d{3,5})\b'), _format_standard),
+    ("standard", re.compile(rf'(?i){_LB}([a-z]{{2,6}})[-_]?(\d{{3,5}}){_RB}'), _format_standard),
 ]
 
 
 def extract_code(filename: str) -> Optional[str]:
     if not filename:
         return None
-    # 预清洗：广告域名、分辨率标签、中文字幕/无码后缀
+    # 预清洗：广告域名、分辨率/编码标签、中文字幕/无码后缀
     clean_name = re.sub(r'(?i)(www\.)?[a-zA-Z0-9_-]+\.(com|net|org|xyz|club|asia|vip|cc|cn|co|me|tw|to|live|work|info|icu|online|shop)(@)?', '', filename)
-    clean_name = re.sub(r'(?i)\[(1080p|720p|8k|4k|hhd|hd|中文字幕|字幕)\]', '', clean_name)
-    clean_name = re.sub(r'(?i)[-_](ch|c|uncensored|diy)\b', '', clean_name)
-    clean_name = re.sub(r'(?i)(?<=\d)(ch|c)\b', '', clean_name)
+    clean_name = re.sub(r'(?i)\[(1080p|720p|2160p|8k|4k|fhd1080|hd1080p?|uhd2160|hhd|hd|中文字幕|字幕)\]', '', clean_name)
+    clean_name = re.sub(rf'(?i){_LB}(fhd1080|hd1080p?|uhd2160|avc1080|1080p|720p|2160p){_RB}', '', clean_name)
+    clean_name = re.sub(rf'(?i)[-_](ch|c|uncensored|diy){_RB}', '', clean_name)
+    clean_name = re.sub(rf'(?i)(?<=\d)(ch|c){_RB}', '', clean_name)
     clean_name = clean_name.strip()
 
     for _name, pattern, formatter in RULES:

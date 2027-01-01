@@ -1,5 +1,7 @@
 import os
 import json
+import shutil
+import tempfile
 
 from config import PROJECT_ROOT
 from gui import task_status
@@ -14,17 +16,46 @@ DEFAULT_BACKUP_PATH = os.path.abspath(
 
 def _atomic_dump(obj, filepath: str):
     """
-    原子写 JSON：先写 .tmp 再 os.replace，主文件永远不会处于半写状态；
-    替换前把上一份完整文件轮转成 .bak 供损坏时回退。
+    原子写 JSON：使用唯一临时文件 + fsync + os.replace，
+    备份 .bak 时采用复制而非移走主文件，保证主文件永不断档。
     """
-    tmp_path = filepath + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=4)
-        f.flush()
-        os.fsync(f.fileno())
+    parent_dir = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent_dir, exist_ok=True)
+
     if os.path.exists(filepath):
-        os.replace(filepath, filepath + ".bak")
-    os.replace(tmp_path, filepath)
+        bak_tmp = None
+        try:
+            fd, bak_tmp = tempfile.mkstemp(dir=parent_dir, prefix=".bak_", suffix=".tmp")
+            os.close(fd)
+            shutil.copy2(filepath, bak_tmp)
+            os.replace(bak_tmp, filepath + ".bak")
+            bak_tmp = None
+        except Exception as e:
+            log.warning("轮转备份 .bak 失败 (%s): %s", filepath, e)
+            if bak_tmp and os.path.exists(bak_tmp):
+                try:
+                    os.remove(bak_tmp)
+                except OSError:
+                    pass
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent_dir,
+            prefix=os.path.basename(filepath) + ".", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            json.dump(obj, f, ensure_ascii=False, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, filepath)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _load_json_with_fallback(filepath: str):

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 # 应用版本（窗口标题、macOS bundle、发布 tag 的单一来源）
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.4.0"
 
 # ============================================================================
 # 路径分层体系 (适配 PyInstaller 打包与开发态)
@@ -126,16 +126,13 @@ HEADERS = {
 # Cookie 文件 — 必须始终放置在可读写的 DATA_DIR 下
 COOKIE_FILE = str(DATA_DIR / 'cookies.json')
 
-# 如果 DATA_DIR 下还没有 cookies.json，而 BUNDLE_DIR 下存在打包内嵌的 cookies.json，
-# 则在初始化时安全地将其复制到 DATA_DIR 下，以保证后续写操作正常。
+# 如果 DATA_DIR 下还没有 cookies.json，直接初始化空字典（不再从安装包复制，杜绝凭证随包泄露）。
 _cookie_user = DATA_DIR / 'cookies.json'
-_cookie_bundle = BUNDLE_DIR / 'cookies.json'
-if not _cookie_user.exists() and _cookie_bundle.exists():
+if not _cookie_user.exists():
     try:
-        import shutil
-        shutil.copyfile(str(_cookie_bundle), str(_cookie_user))
+        _cookie_user.write_text('{}', encoding='utf-8')
     except Exception as e:
-        print(f"初始化复制 Cookie 文件失败: {e}")
+        print(f"初始化 Cookie 文件失败: {e}")
 
 # 自动迁移历史配置文件逻辑。
 # 注意：不在 import 时执行（避免副作用删改用户文件），由应用启动入口显式调用。

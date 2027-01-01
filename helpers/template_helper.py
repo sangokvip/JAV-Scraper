@@ -22,9 +22,17 @@ def clean_path_component(val: str) -> str:
     """
     val = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", str(val))
     val = val.strip().rstrip(". ")
-    if val.split(".")[0].upper() in _WIN_RESERVED:
+    if val.split(".")[0].rstrip(" ").upper() in _WIN_RESERVED:
         val = "_" + val
     return val
+
+
+def _truncate_utf8(text: str, max_bytes: int = 200) -> str:
+    """按 UTF-8 字节上限安全截断目录名，防止 APFS/ext4 255 字节上限触发 ENAMETOOLONG。"""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 def format_target_path(template: str, output_dir: str, code: str, detail: dict) -> str:
     """
@@ -95,7 +103,7 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
     for p in split_parts:
         # 模板里用户手写的字面量（如 "我的收藏."）同样要过一遍清洗，
         # 否则 Windows 上会得到与预期不一致的目录名
-        p_clean = clean_path_component(p)
+        p_clean = clean_path_component(_truncate_utf8(p, 200))
         if not p_clean or p_clean in ('.', '..'):
             continue
         parts.append(p_clean)
@@ -103,8 +111,8 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
     if not parts:
         parts = [f"[{code_clean}] {title_clean}"]
         
-    # 最后一级目录进行最大安全长度截断，防止超出系统限制 (建议截断至 80 字符)
-    parts[-1] = parts[-1][:80].rstrip(". ").strip()
+    # 最后一级目录进行最大安全长度截断，截断后重新清洗防止退化为空或保留设备名
+    parts[-1] = clean_path_component(_truncate_utf8(parts[-1][:80], 200)) or f"[{code_clean}]"
 
     # 拼接并生成最终绝对路径
     target_folder = os.path.abspath(os.path.join(output_dir, *parts))
@@ -114,6 +122,6 @@ def format_target_path(template: str, output_dir: str, code: str, detail: dict) 
     if sys.platform == "win32" and len(target_folder) > _WIN_MAX_DIR_LEN:
         overflow = len(target_folder) - _WIN_MAX_DIR_LEN
         keep = max(len(parts[-1]) - overflow, len(code_clean) + 2)
-        parts[-1] = parts[-1][:keep].rstrip(". ").strip()
+        parts[-1] = clean_path_component(parts[-1][:keep]) or f"[{code_clean}]"
         target_folder = os.path.abspath(os.path.join(output_dir, *parts))
     return target_folder

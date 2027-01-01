@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QTableWidget,
     QTableWidgetItem, QPushButton, QLabel, QLineEdit,
     QFileDialog, QAbstractItemView, QHeaderView, QRadioButton, QButtonGroup,
-    QCheckBox
+    QCheckBox, QSplitter
 )
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap, QIcon
@@ -275,17 +275,29 @@ class MainWindow(QMainWindow):
         
         center_layout.addWidget(self.filter_widget)
 
-        # 任务表格
+        # 任务表格（全列自由拖拽 + 自动换行不截断 + 行高自适应）
         self.table = TaskTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["ID", "原文件名", "识别番号 (可双击编辑)", "当前状态"])
+        self.table.setHorizontalHeaderLabels(["ID", "原文件名", "识别番号", "当前状态"])
+        code_header_item = self.table.horizontalHeaderItem(2)
+        if code_header_item:
+            code_header_item.setToolTip("双击单元格可直接编辑番号")
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 40)
-        self.table.setColumnWidth(2, 160)
-        self.table.setColumnWidth(3, 150)
-        self.table.verticalHeader().setVisible(False)
+        self.table.setWordWrap(True)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        header.setMinimumSectionSize(40)
+        self.table.setColumnWidth(0, 42)
+        self.table.setColumnWidth(1, 230)
+        self.table.setColumnWidth(2, 115)
+        self.table.setColumnWidth(3, 210)
+        v_header = self.table.verticalHeader()
+        v_header.setVisible(False)
+        v_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        v_header.setMinimumSectionSize(36)
+        header.sectionResized.connect(lambda *_: self.table.resizeRowsToContents())
         center_layout.addWidget(self.table)
 
         # 无任务占位提示区
@@ -318,26 +330,29 @@ class MainWindow(QMainWindow):
         btn_control_layout = QVBoxLayout()
         btn_control_layout.setSpacing(6)
 
-        # 按钮行 1：导入与清空
+        # 按钮行 1：导入与清空（紧凑内边距与精简文案，避免窄屏截断）
         btn_row1_layout = QHBoxLayout()
+        btn_row1_layout.setSpacing(6)
         self.btn_clear = QPushButton("一键清空")
         self.btn_clear.setObjectName("ClearBtn")
         self.btn_remove_selected = QPushButton("移除所选")
         self.btn_remove_selected.setObjectName("RemoveSelectedBtn")
         self.btn_retry_failed = QPushButton("重试失败")
         self.btn_retry_failed.setObjectName("RetryFailedBtn")
-        self.btn_import_dir = QPushButton("导入文件夹...")
+        self.btn_import_dir = QPushButton("导入目录")
         self.btn_import_dir.setObjectName("ImportDirBtn")
-        self.btn_add_code = QPushButton("手动输入番号...")
+        self.btn_import_dir.setToolTip("选择整个文件夹批量导入视频")
+        self.btn_add_code = QPushButton("手动番号")
         self.btn_add_code.setObjectName("AddCodeBtn")
+        self.btn_add_code.setToolTip("手动输入或搜索番号进行刮削")
         self.btn_settings = QPushButton("⚙ 设置")
         self.btn_settings.setObjectName("SettingsBtn")
-        btn_row1_layout.addWidget(self.btn_clear)
-        btn_row1_layout.addWidget(self.btn_remove_selected)
-        btn_row1_layout.addWidget(self.btn_retry_failed)
-        btn_row1_layout.addWidget(self.btn_import_dir)
-        btn_row1_layout.addWidget(self.btn_add_code)
-        btn_row1_layout.addWidget(self.btn_settings)
+        for btn in (
+            self.btn_clear, self.btn_remove_selected, self.btn_retry_failed,
+            self.btn_import_dir, self.btn_add_code, self.btn_settings,
+        ):
+            btn.setProperty("class", "CompactActionBtn")
+            btn_row1_layout.addWidget(btn)
         btn_control_layout.addLayout(btn_row1_layout)
 
         # 按钮行 2：仅刮削与整理动作
@@ -351,12 +366,13 @@ class MainWindow(QMainWindow):
         btn_control_layout.addLayout(btn_row2_layout)
 
         center_layout.addLayout(btn_control_layout)
-        main_layout.addWidget(center_panel, stretch=1)
+        center_panel.setMinimumWidth(420)
 
         # ================== 右侧：预览卡片 ==================
         right_panel = QWidget()
         right_panel.setObjectName("RightPanel")
-        right_panel.setFixedWidth(320)
+        right_panel.setMinimumWidth(260)
+        right_panel.setMaximumWidth(560)
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(12, 12, 12, 12)
         right_layout.setSpacing(12)
@@ -364,6 +380,7 @@ class MainWindow(QMainWindow):
         self.lbl_cover = QLabel("选择影片以预览海报")
         self.lbl_cover.setObjectName("CoverPreview")
         self.lbl_cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_cover.setWordWrap(True)
         self.lbl_cover.setFixedHeight(340)
         right_layout.addWidget(self.lbl_cover)
 
@@ -387,11 +404,13 @@ class MainWindow(QMainWindow):
         self.lbl_info_title = QLabel("影片番号与标题")
         self.lbl_info_title.setObjectName("InfoTitle")
         self.lbl_info_title.setWordWrap(True)
+        self.lbl_info_title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         detail_container_layout.addWidget(self.lbl_info_title)
 
         self.lbl_info_details = QLabel("制片商: -\n发行日期: -\n演员: -")
         self.lbl_info_details.setObjectName("InfoDetails")
         self.lbl_info_details.setWordWrap(True)
+        self.lbl_info_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         detail_container_layout.addWidget(self.lbl_info_details)
 
         # 剧照横向滚动区域
@@ -417,6 +436,7 @@ class MainWindow(QMainWindow):
         # 磁力链接展示区域
         self.lbl_magnet_title = QLabel("磁力链接 (点击复制):")
         self.lbl_magnet_title.setObjectName("MagnetTitle")
+        self.lbl_magnet_title.setWordWrap(True)
         detail_container_layout.addWidget(self.lbl_magnet_title)
 
         self.table_magnet = QTableWidget(0, 3)
@@ -438,7 +458,18 @@ class MainWindow(QMainWindow):
         self.detail_scroll.setWidget(detail_container)
         
         right_layout.addWidget(self.detail_scroll)
-        main_layout.addWidget(right_panel)
+
+        # 中栏与右栏使用 QSplitter，支持自由拖拽调节识别区与预览区宽度
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setObjectName("MainSplitter")
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(8)
+        self.main_splitter.addWidget(center_panel)
+        self.main_splitter.addWidget(right_panel)
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 0)
+        self.main_splitter.setSizes([600, 320])
+        main_layout.addWidget(self.main_splitter, stretch=1)
 
         self.setAcceptDrops(True)
         

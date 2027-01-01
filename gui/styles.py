@@ -18,15 +18,55 @@ STYLE_SHEET = """
         font-weight: bold;
         color: #1A1C2E;
     }
-    QLineEdit, QTextEdit {
+    QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
         background-color: #FFFFFF;
         border: 1px solid #E5EAF2;
         border-radius: 8px;
         padding: 6px 10px;
         color: #1A1C2E;
+        selection-background-color: #FF5924;
+        selection-color: #FFFFFF;
     }
-    QLineEdit:focus, QTextEdit:focus {
+    QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
         border: 1.5px solid #FF5924;
+    }
+    QSpinBox, QDoubleSpinBox {
+        min-width: 96px;
+        padding-right: 22px;
+    }
+    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::down-button, QDoubleSpinBox::down-button {
+        subcontrol-origin: border;
+        width: 20px;
+        background-color: #F5F7F9;
+        border-left: 1px solid #E5EAF2;
+    }
+    QSpinBox::up-button, QDoubleSpinBox::up-button {
+        subcontrol-position: top right;
+        border-top-right-radius: 7px;
+        border-bottom: 1px solid #E5EAF2;
+    }
+    QSpinBox::down-button, QDoubleSpinBox::down-button {
+        subcontrol-position: bottom right;
+        border-bottom-right-radius: 7px;
+    }
+    QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+    QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+        background-color: rgba(255, 89, 36, 0.14);
+    }
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+        width: 0px;
+        height: 0px;
+        border-left: 4px solid transparent;
+        border-right: 4px solid transparent;
+        border-bottom: 5px solid #4A5465;
+    }
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+        width: 0px;
+        height: 0px;
+        border-left: 4px solid transparent;
+        border-right: 4px solid transparent;
+        border-top: 5px solid #4A5465;
     }
     #TemplateExampleLabel {
         color: #748297;
@@ -330,6 +370,24 @@ STYLE_SHEET = """
         background: none;
     }
 
+    QPushButton.CompactActionBtn {
+        padding: 7px 10px;
+        font-size: 12px;
+        border-radius: 16px;
+    }
+    QPushButton.CompactActionBtn:pressed {
+        padding-top: 8px;
+        padding-bottom: 6px;
+    }
+    QSplitter::handle:horizontal {
+        background-color: transparent;
+        width: 8px;
+        margin: 12px 2px;
+        border-radius: 2px;
+    }
+    QSplitter::handle:horizontal:hover {
+        background-color: rgba(255, 89, 36, 0.35);
+    }
     /* 药丸状态过滤单选按钮样式 */
     QPushButton.PillFilter {
         background-color: #FFFFFF;

@@ -42,19 +42,18 @@ def ensure_server(proxy_url: str = None) -> int:
         spec.loader.exec_module(mod)
         mod.PROXY = proxy_url or None
 
-        # 端口 0 由系统分配空闲端口，避免 5000 被占用
-        probe = socket.socket()
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-        probe.close()
+        # 直接用 werkzeug.make_server 同步绑定端口 0，避免 probe 端口 TOCTOU 与浏览器过早连接被拒
+        from werkzeug.serving import make_server
+        server = make_server("127.0.0.1", 0, mod.app, threaded=True)
+        port = server.server_port
 
         threading.Thread(
-            target=lambda: mod.app.run(host="127.0.0.1", port=port, debug=False,
-                                       threaded=True, use_reloader=False),
+            target=server.serve_forever,
             daemon=True,
         ).start()
 
         _state["port"] = port
         _state["module"] = mod
+        _state["server"] = server
         log.info(f"在线播放服务已启动: http://127.0.0.1:{port}")
         return port

@@ -6,11 +6,11 @@ import threading
 import traceback
 import requests
 from PySide6.QtCore import QRunnable, QObject, Signal
-from lib import AdapterFactory
+from lib.adapter_factory import AdapterFactory
 from lib import detail_cache
 from lib import undo_journal
 from helpers.subtitle_helper import find_matching_subtitles, move_and_rename_subtitles
-from helpers.template_helper import format_target_path
+from helpers.template_helper import format_target_path, clean_path_component
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -21,12 +21,32 @@ log = get_logger(__name__)
 _thread_local = threading.local()
 
 
+def _cookie_file_mtime() -> float:
+    try:
+        import config
+        return os.path.getmtime(config.COOKIE_FILE)
+    except OSError:
+        return 0.0
+
+
 def _get_thread_adapter(platform_name: str, proxies: dict = None):
-    key = f"{platform_name}:{json.dumps(proxies, sort_keys=True, default=str)}"
+    cookie_ver = _cookie_file_mtime() if platform_name == 'javdb' else 0.0
+    key = f"{platform_name}:{json.dumps(proxies, sort_keys=True, default=str)}:{cookie_ver}"
     cache = getattr(_thread_local, 'adapters', None)
     if cache is None:
         cache = _thread_local.adapters = {}
     if key not in cache:
+        # 清理同平台旧缓存实例（例如切换代理或更新 Cookie 后），关闭旧 Session 防止 FD 泄漏
+        prefix = f"{platform_name}:"
+        for old_key in [k for k in cache if k.startswith(prefix)]:
+            old_adapter = cache.pop(old_key, None)
+            for attr in ('session', 'http'):
+                sess = getattr(old_adapter, attr, None) or getattr(getattr(old_adapter, 'api', None), attr, None)
+                if sess and hasattr(sess, 'close'):
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
         cache[key] = AdapterFactory.create_adapter(platform_name, proxies=proxies)
     return cache[key]
 
@@ -59,6 +79,38 @@ class ScrapeWorker(QRunnable):
         self.force_refresh = force_refresh
         self.signals = WorkerSignals()
         self.is_cancelled = False
+
+    def _download_image_bytes(self, img_url: str, timeout: int = 10):
+        """使用浏览器指纹 + 自动 Referer + Content-Type 校验下载图片字节，防止 403 或落盘损坏 HTML。"""
+        from urllib.parse import urlsplit
+        parts = urlsplit(img_url)
+        referer = f"{parts.scheme}://{parts.netloc}/" if parts.scheme and parts.netloc else ""
+        headers = {
+            "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+        }
+        if referer:
+            headers["Referer"] = referer
+        sess = None
+        try:
+            try:
+                from curl_cffi import requests as browser_requests
+                sess = browser_requests.Session(impersonate="chrome120")
+                r = sess.get(img_url, timeout=timeout, proxies=self.proxies, headers=headers)
+            except ImportError:
+                r = requests.get(img_url, timeout=timeout, proxies=self.proxies, headers=headers)
+            if r.status_code != 200 or not r.content:
+                return None
+            content_type = r.headers.get("Content-Type", "").lower()
+            if "text/html" in content_type:
+                log.warning("下载图片返回 HTML 非图片内容，已忽略: %s", img_url)
+                return None
+            return r.content
+        finally:
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     def _copy_file_cancellable(self, src: str, dst: str, chunk_size: int = 16 * 1024 * 1024):
         """
@@ -107,66 +159,46 @@ class ScrapeWorker(QRunnable):
                 if ".." in self.code or "/" in self.code or "\\" in self.code:
                     raise PermissionError(f"安全校验失败：检测到恶意番号或路径穿越符号 ({self.code})")
 
-                last_error = None
-                if self.cached_detail:
-                    # 浅拷贝：cached_detail 与主线程共享同一对象，
-                    # 工作线程直接改（如清空 magnets）会与预览渲染竞争
-                    detail = dict(self.cached_detail)
+                errors = []
+                detail = dict(self.cached_detail) if self.cached_detail else None
+                if detail:
                     self.signals.progress.emit(self.file_path, "使用已缓存的刮削数据...")
-                else:
+                elif not self.force_refresh:
+                    detail = detail_cache.get("javdb", self.code)
+                    if detail:
+                        self.signals.progress.emit(self.file_path, "命中本地刮削缓存...")
+
+                if detail and detail.get('source') == 'javbus' and not detail.get('magnets_loaded'):
                     detail = None
 
-                    # 磁盘缓存：TTL 内同番号重复刮削零网络请求。
-                    # 用户明确要求重新刮削时（force_refresh）跳过缓存
-                    if not self.force_refresh:
-                        detail = detail_cache.get("javdb", self.code)
-                        if detail:
-                            self.signals.progress.emit(self.file_path, "命中本地刮削缓存...")
-
-                    if not detail:
+                if not detail:
+                    for source in ('javdb', 'javbus', 'jav321'):
+                        if self.is_cancelled:
+                            self.signals.finished.emit(self.file_path, "cancelled")
+                            return
+                        self.signals.progress.emit(
+                            self.file_path, f"正在从 {source.upper()} 平台刮削数据...")
                         try:
-                            if self.is_cancelled:
-                                self.signals.finished.emit(self.file_path, "cancelled")
-                                return
-                            self.signals.progress.emit(self.file_path, "正在从 JAVDB 平台刮削数据...")
-                            adapter = _get_thread_adapter("javdb", self.proxies)
+                            adapter = _get_thread_adapter(source, self.proxies)
                             detail = adapter.get_video_by_code(self.code)
                             if detail:
+                                detail['source'] = source
+                                # 保留既有缓存命名空间，内容记录实际来源。
                                 detail_cache.put("javdb", self.code, detail)
-                        except Exception as scrape_err:
-                            last_error = scrape_err
-                            log.error(f"[JAVDB] 刮削过程中发生网络异常: {scrape_err}")
-
-                    # 若 JAVDB 刮削失败或返回空，降级回退至 JAV321 直连
-                    if not detail:
-                        try:
-                            if self.is_cancelled:
-                                self.signals.finished.emit(self.file_path, "cancelled")
-                                return
-                            self.signals.progress.emit(self.file_path, "JAVDB 刮削失败，正在降级回退至 JAV321 (直连)...")
-                            adapter_fallback = _get_thread_adapter("jav321", self.proxies)
-                            detail = adapter_fallback.get_video_by_code(self.code)
-                            if detail:
-                                detail_cache.put("javdb", self.code, detail)
-                                self.signals.progress.emit(self.file_path, "成功从 JAV321 平台获取到刮削数据。")
-                        except Exception as fallback_err:
-                            last_error = fallback_err
-                            log.error(f"[JAV321] 降级刮削也失败: {fallback_err}")
+                                break
+                        except Exception as error:
+                            errors.append(f"{source.upper()}: {error}")
+                            log.error("[%s] 刮削失败: %s", source.upper(), error)
 
                 if not detail:
-                    # 区分"确实查不到"与"网络/代理异常"，否则用户无从排查
-                    if last_error is not None:
-                        self.signals.finished.emit(self.file_path, f"刮削失败 ({last_error})")
-                    else:
-                        self.signals.finished.emit(self.file_path, f"在平台中找不到番号: {self.code}")
+                    message = ("刮削失败: " + "；".join(errors) if errors else
+                               f"在平台中找不到番号: {self.code}")
+                    self.signals.finished.emit(self.file_path, message)
                     return
 
                 if self.is_cancelled:
                     self.signals.finished.emit(self.file_path, "cancelled")
                     return
-
-                if not self.file_path.startswith("__virtual__:"):
-                    detail["magnets"] = []
 
                 self.signals.preview_loaded.emit(self.file_path, detail)
 
@@ -181,13 +213,22 @@ class ScrapeWorker(QRunnable):
                 self.signals.progress.emit(self.file_path, "正在生成归档路径...")
                 target_folder = format_target_path(self.rename_template, self.output_dir, self.code, detail)
                 
-                # 安全防御（commonpath 而非 startswith，避免 /out-backup 被误判在 /out 内）
-                abs_target = os.path.abspath(target_folder)
-                abs_output = os.path.abspath(self.output_dir)
-                if os.path.commonpath([abs_target, abs_output]) != abs_output:
+                # 安全防御（realpath 防符号链接逃逸，commonpath 防前缀绕过，捕获跨盘 ValueError）
+                abs_target = os.path.realpath(target_folder)
+                abs_output = os.path.realpath(self.output_dir)
+                try:
+                    in_output = os.path.commonpath([abs_target, abs_output]) == abs_output
+                except ValueError:
+                    in_output = False
+                if not in_output:
                     raise PermissionError(f"安全校验失败：目标路径试图跳出根保存目录 ({abs_target})")
                     
-                os.makedirs(target_folder, exist_ok=True)
+                try:
+                    os.makedirs(target_folder, exist_ok=True)
+                except PermissionError:
+                    raise OSError(13, f"创建目标文件夹失败：无权限访问或写入目标路径 '{target_folder}'。请检查路径是否存在或已授予完全磁盘访问权限。")
+
+                safe_code = clean_path_component(self.code) or "UNKNOWN"
 
                 # 3. 处理字幕和重命名整理
                 has_subtitle_file = False
@@ -227,7 +268,7 @@ class ScrapeWorker(QRunnable):
                         if not cd_suffix and len(video_files) > 1:
                             cd_suffix = f"-CD{idx+1}"
                             
-                        target_video_name = f"{self.code}{cd_suffix}{ext}"
+                        target_video_name = f"{safe_code}{cd_suffix}{ext}"
                         target_video_path = os.path.join(target_folder, target_video_name)
                         
                         # 冲突检验与解决
@@ -241,7 +282,7 @@ class ScrapeWorker(QRunnable):
                                 copy_idx = 1
                                 while True:
                                     copy_tag = "_副本" if copy_idx == 1 else f"_副本{copy_idx}"
-                                    target_video_name = f"{self.code}{cd_suffix}{copy_tag}{ext}"
+                                    target_video_name = f"{safe_code}{cd_suffix}{copy_tag}{ext}"
                                     target_video_path = os.path.join(target_folder, target_video_name)
                                     if not os.path.exists(target_video_path):
                                         break
@@ -278,9 +319,15 @@ class ScrapeWorker(QRunnable):
                     self.signals.finished.emit(self.file_path, "cancelled")
                     return
                 self.signals.progress.emit(self.file_path, "正在生成元数据 NFO...")
-                nfo_path = os.path.join(target_folder, f"{self.code}.nfo")
+                nfo_path = os.path.join(target_folder, f"{safe_code}.nfo")
                 
-                abs_nfo = os.path.abspath(nfo_path)
+                abs_nfo = os.path.realpath(nfo_path)
+                try:
+                    nfo_in_output = os.path.commonpath([abs_nfo, abs_output]) == abs_output
+                except ValueError:
+                    nfo_in_output = False
+                if not nfo_in_output:
+                    raise PermissionError(f"安全校验失败：NFO 写路径试图跳出根保存目录 ({abs_nfo})")
                 if os.path.commonpath([abs_nfo, abs_output]) != abs_output:
                     raise PermissionError(f"安全校验失败：NFO 写路径试图跳出根保存目录 ({abs_nfo})")
                 
@@ -332,16 +379,16 @@ class ScrapeWorker(QRunnable):
                 self.signals.progress.emit(self.file_path, "正在下载封面大图...")
                 cover_url = detail.get("cover_url")
                 if cover_url:
-                    r = requests.get(cover_url, timeout=10, proxies=self.proxies)
-                    if r.status_code == 200:
+                    cover_bytes = self._download_image_bytes(cover_url, timeout=10)
+                    if cover_bytes:
                         if self.is_cancelled:
                             self.signals.finished.emit(self.file_path, "cancelled")
                             return
                         with open(os.path.join(target_folder, "poster.jpg"), "wb") as f:
-                            f.write(r.content)
+                            f.write(cover_bytes)
                         # NFO 引用了 fanart.jpg，必须真实落盘一份
                         with open(os.path.join(target_folder, "fanart.jpg"), "wb") as f:
-                            f.write(r.content)
+                            f.write(cover_bytes)
 
                 # 6. 下载样品预览图 (根据偏好设置控制)
                 thumbnails = detail.get("thumbnail_images", [])
@@ -360,26 +407,29 @@ class ScrapeWorker(QRunnable):
                         if self.is_cancelled:
                             return False
                         try:
-                            r = requests.get(img_url, timeout=8, proxies=self.proxies)
-                            if r.status_code == 200:
+                            img_bytes = self._download_image_bytes(img_url, timeout=8)
+                            if img_bytes:
                                 if self.is_cancelled:
                                     return False
                                 img_path = os.path.join(extrafanart_dir, f"fanart{idx+1}.jpg")
                                 with open(img_path, "wb") as f:
-                                    f.write(r.content)
+                                    f.write(img_bytes)
                                 return True
                         except Exception as img_err:
                             log.error(f"下载剧照失败 {img_url}: {img_err}")
                         return False
 
                     completed = 0
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+                    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+                    try:
                         tasks = {executor.submit(download_image, (idx, img_url)): idx for idx, img_url in enumerate(thumbnails)}
                         for future in concurrent.futures.as_completed(tasks):
                             if self.is_cancelled:
                                 break
                             completed += 1
                             self.signals.progress.emit(self.file_path, f"正在下载预览图 ({completed}/{len(thumbnails)})...")
+                    finally:
+                        executor.shutdown(wait=not self.is_cancelled, cancel_futures=True)
 
                 if self.is_cancelled:
                     self.signals.finished.emit(self.file_path, "cancelled")
@@ -399,15 +449,7 @@ class ScrapeWorker(QRunnable):
                 if self.is_cancelled:
                     self.signals.finished.emit(self.file_path, "cancelled")
                     return
-                tb_str = traceback.format_exc()
-                try:
-                    import config
-                    log_path = str(config.DATA_DIR / "jav_scraper_error.log")
-                    with open(log_path, "a", encoding="utf-8") as log_f:
-                        log_f.write(f"=== Error for {self.file_path} ===\n{tb_str}\n\n")
-                except Exception as log_err:
-                    log.error(f"写入 error.log 失败: {log_err}")
-                traceback.print_exc()
+                log.exception("整理任务执行异常 (%s)", self.file_path)
                 
                 err_msg = str(e)
                 if isinstance(e, OSError):
@@ -416,7 +458,10 @@ class ScrapeWorker(QRunnable):
                     elif e.errno == 22:
                         err_msg = "文件名过长或路径格式不受当前磁盘文件系统支持"
                     elif e.errno in (1, 13):
-                        err_msg = "文件正被其他程序(如播放器/下载器)锁定占用或无写入权限"
+                        if "创建目标文件夹失败" in str(e):
+                            err_msg = str(e)
+                        else:
+                            err_msg = "无写入权限或文件正被其他程序(如播放器/下载器)锁定占用"
                 self.signals.finished.emit(self.file_path, f"整理异常: {err_msg}")
         finally:
             self.signals.finished_worker.emit(self)

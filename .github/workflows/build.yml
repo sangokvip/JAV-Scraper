@@ -147,6 +147,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum JAV_SCRAPER_* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - run: ls -la artifacts
 
       - uses: softprops/action-gh-release@v2

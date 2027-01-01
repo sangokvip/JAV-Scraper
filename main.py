@@ -21,6 +21,12 @@ def main():
     config.migrate_legacy_configs()
     _prepare_windows()
     app = QApplication(sys.argv)
+    try:
+        from gui.macos_accessibility import install_table_selection_fix
+        install_table_selection_fix()
+    except Exception as e:
+        from lib.logger import get_logger
+        get_logger(__name__).warning("安装 macOS 表格无障碍修复失败，已降级继续启动: %s", e)
     window = MainWindow()
     controller = Controller(window)
     window.show()

@@ -7,13 +7,18 @@
 import os
 import sys
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
-    QPushButton, QSpinBox, QDoubleSpinBox, QFileDialog, QDialogButtonBox
+    QPushButton, QSpinBox, QDoubleSpinBox, QFileDialog, QDialogButtonBox,
+    QCheckBox
 )
+import config
 
 
 class SettingsDialog(QDialog):
+    check_update_requested = Signal()
+
     def __init__(self, parent=None, settings: dict = None):
         super().__init__(parent)
         self.setWindowTitle("设置")
@@ -49,10 +54,26 @@ class SettingsDialog(QDialog):
         player_row.addWidget(btn_browse)
         form.addRow("自定义播放器:", player_row)
 
+        update_row = QHBoxLayout()
+        lbl_ver = QLabel(f"当前版本 v{config.APP_VERSION}")
+        lbl_ver.setStyleSheet("color: #4A5465; font-weight: normal;")
+        self.btn_check_update = QPushButton("检查更新")
+        self.btn_check_update.clicked.connect(self.check_update_requested.emit)
+        update_row.addWidget(lbl_ver)
+        update_row.addStretch()
+        update_row.addWidget(self.btn_check_update)
+        form.addRow("软件更新:", update_row)
+
+        self.chk_auto_update = QCheckBox("启动时自动检查新版本")
+        self.chk_auto_update.setChecked(bool(settings.get("auto_check_update", True)))
+        form.addRow("", self.chk_auto_update)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -75,4 +96,5 @@ class SettingsDialog(QDialog):
             "scrape_concurrency": self.spin_concurrency.value(),
             "rate_limit_interval": round(self.spin_rate.value(), 2),
             "custom_player_path": self.player_input.text().strip(),
+            "auto_check_update": self.chk_auto_update.isChecked(),
         }

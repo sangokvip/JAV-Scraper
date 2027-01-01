@@ -54,6 +54,7 @@ from bs4 import BeautifulSoup
 
 import config
 from utils import JSONExporter, ImageDownloader, MagnetExporter, DataProcessor
+from lib.scrape_errors import ScrapeError, PageStructureError, validate_page
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -216,19 +217,26 @@ class JavdbAPI:
         return normalized
     
     def _load_cookies(self):
-        """从文件加载 cookies"""
+        """从文件加载 cookies（默认补齐 over18 与 locale）"""
+        self.session.cookies.update({'over18': '1', 'locale': 'zh'})
         cookie_path = Path(config.COOKIE_FILE)
         if cookie_path.exists():
             try:
                 with open(cookie_path, 'r', encoding='utf-8') as f:
                     cookies = json.load(f)
-                    self.session.cookies.update(cookies)
+                    if isinstance(cookies, dict):
+                        self.session.cookies.update(cookies)
             except Exception as e:
-                pass
+                log.warning("加载 Cookie 文件失败 (%s): %s", cookie_path, e)
     
     def _get_full_url(self, path: str) -> str:
-        """获取完整 URL"""
+        """获取完整 URL（若传入已知 JAVDB 域名的绝对 URL，自动跟随当前 base_url）"""
         if path.startswith('http'):
+            parsed = urlparse(path)
+            known_hosts = {urlparse(d).netloc for d in (config.JAVDB.get('domains') or [])}
+            if parsed.netloc in known_hosts:
+                base_parsed = urlparse(self.base_url)
+                return parsed._replace(scheme=base_parsed.scheme, netloc=base_parsed.netloc).geturl()
             return path
         return urljoin(self.base_url, path)
     
@@ -280,11 +288,6 @@ class JavdbAPI:
                 else:
                     response = self.session.post(url, **kwargs)
 
-                if response.status_code == 200:
-                    with self._stats_lock:
-                        self.success_count += 1
-                    return response
-
                 last_status = response.status_code
 
                 # 429 限流：尊重服务端 Retry-After，不计入域名切换
@@ -300,6 +303,24 @@ class JavdbAPI:
                         continue
                     break
 
+                # 先校验页面是否被封/需验证；若可切换备用域名则先切域重试
+                try:
+                    validate_page(response, 'JAVDB', check_status=False)
+                except ScrapeError:
+                    if domain_switches < domain_count - 1:
+                        self._switch_domain()
+                        url = self._get_full_url(path)
+                        domain_switches += 1
+                        self._load_cookies()
+                        time.sleep(backoff_base)
+                        continue
+                    raise
+
+                if response.status_code == 200:
+                    with self._stats_lock:
+                        self.success_count += 1
+                    return response
+
                 if response.status_code in [403, 503] and domain_switches < domain_count - 1:
                     self._switch_domain()
                     url = self._get_full_url(path)
@@ -311,8 +332,17 @@ class JavdbAPI:
 
                 response.raise_for_status()
 
+            except ScrapeError:
+                raise
             except Exception as e:
                 last_exception = e
+                if domain_switches < domain_count - 1:
+                    self._switch_domain()
+                    url = self._get_full_url(path)
+                    domain_switches += 1
+                    self._load_cookies()
+                    time.sleep(backoff_base)
+                    continue
                 attempt += 1
                 if attempt < max_attempts:
                     # 指数退避：2s → 4s → 8s...，上限 30s
@@ -367,12 +397,17 @@ class JavdbAPI:
         """
         response = self.get(f'/v/{video_id}')
         soup = BeautifulSoup(response.text, 'lxml')
+        if not soup.select_one('.video-detail, .video-meta-panel'):
+            raise PageStructureError('JAVDB: 详情页面结构异常，无法解析影片')
         
         title = self._extract_title(soup)
         code = self._extract_code(soup)
+        if not title or not code:
+            raise PageStructureError('JAVDB: 详情页面缺少标题或番号')
         date = self._extract_date(soup)
         tags = self._extract_tags(soup)
         series = self._extract_series(soup)
+        maker = self._extract_maker(soup)
         actor_entries = self._extract_actor_entries(soup)
         actors = [entry.get("actor_name", "") for entry in actor_entries if entry.get("actor_name")]
         actor_refs = [entry for entry in actor_entries if entry.get("actor_id")]
@@ -380,8 +415,8 @@ class JavdbAPI:
         thumbnail_images = DataProcessor.extract_hd_thumbnails(video_id, soup)
         preview_video = self._extract_preview_video(soup)
         
-        cover_url = ""
-        if thumbnail_images and len(thumbnail_images) > 0:
+        cover_url = self._extract_cover(soup)
+        if not cover_url and thumbnail_images:
             cover_url = thumbnail_images[0]
         
         result = {
@@ -391,6 +426,7 @@ class JavdbAPI:
             'date': date,
             'tags': tags,
             'series': series,
+            'maker': maker,
             'actors': actors,
             'actor_refs': actor_refs,
             'magnets': magnets,
@@ -409,7 +445,7 @@ class JavdbAPI:
         """
         根据番号搜索并获取作品全量信息
         
-        搜索code，模糊匹配到的第一个结果就是
+        搜索 code 并精确匹配番号，避免误抓其他影片
         
         Args:
             code: 番号 (如 MIDA-583, SSIS-001)
@@ -426,23 +462,23 @@ class JavdbAPI:
         
         items = soup.select('div.item a')
         if not items:
+            if not soup.select_one('.movie-list') and not any(
+                marker in soup.get_text() for marker in ('沒有結果', '没有结果', 'No results')
+            ):
+                raise PageStructureError('JAVDB: 搜索页面结构异常，无法确认是否有匹配影片')
             return None
 
         # 优先取 code 精确相等的结果：模糊搜索首条可能是别的番号（搜 ABP-1 命中 ABP-100）
         target = code.strip().upper()
         work = None
-        fallback = None
         for item in items:
             parsed = self._parse_work_item(item)
             if not parsed:
                 continue
-            if fallback is None:
-                fallback = parsed
             if parsed.get('code', '').upper() == target:
                 work = parsed
                 break
-        if work is None:
-            work = fallback
+        # 番号查询必须精确匹配，避免无匹配时误用其他影片。
 
         if not work:
             return None
@@ -510,6 +546,35 @@ class JavdbAPI:
                 series_link = section.select_one('a')
                 if series_link:
                     return series_link.get_text(strip=True)
+        return ""
+
+    def _extract_maker(self, soup: BeautifulSoup) -> str:
+        """提取片商/发行商"""
+        tag_sections = soup.select('.panel-block')
+        for section in tag_sections:
+            strong_elem = section.select_one('strong')
+            if not strong_elem:
+                continue
+            label = strong_elem.get_text()
+            if any(k in label for k in ('片商', '製作', '制作', '發行', '发行')):
+                link = section.select_one('a')
+                if link:
+                    return link.get_text(strip=True)
+        return ""
+
+    def _extract_cover(self, soup: BeautifulSoup) -> str:
+        """提取主海报封面 URL（优先 .video-cover，避免误将第一张剧照当主海报）"""
+        for selector in ('img.video-cover', '.column-video-cover img', '.video-meta-panel img.video-cover'):
+            img = soup.select_one(selector)
+            if not img:
+                continue
+            src = str(img.get('src') or img.get('data-src') or '').strip()
+            if src:
+                if src.startswith('//'):
+                    return f'https:{src}'
+                if src.startswith('/'):
+                    return urljoin(self.base_url, src)
+                return src
         return ""
     
     def _extract_date(self, soup: BeautifulSoup) -> str:
@@ -603,9 +668,10 @@ class JavdbAPI:
             ('.preview-video video', ('src', 'data-src')),
             ('.video-preview video source', ('src', 'data-src')),
             ('.video-preview video', ('src', 'data-src')),
-            ('source[type=\"application/x-mpegURL\"]', ('src', 'data-src')),
-            ('source[type^=\"video/\"]', ('src', 'data-src')),
-            ('[data-url]', ('data-url',)),
+            ('source[type="application/x-mpegURL"]', ('src', 'data-src')),
+            ('source[type^="video/"]', ('src', 'data-src')),
+            ('.preview-video [data-url]', ('data-url',)),
+            ('.video-preview [data-url]', ('data-url',)),
         ):
             for node in soup.select(selector):
                 for attr_name in attr_names:
@@ -1273,6 +1339,10 @@ class JavdbAPI:
         
         videos = []
         items = soup.select('div.item a')
+        if not items and not soup.select_one('.movie-list') and not any(
+            marker in soup.get_text() for marker in ('沒有結果', '没有结果', 'No results')
+        ):
+            raise PageStructureError('JAVDB: 搜索页面结构异常或需要登录验证')
         
         for item in items:
             try:

@@ -1,8 +1,12 @@
 import requests
+from urllib.parse import urlsplit
+from curl_cffi import requests as browser_requests
 from PySide6.QtCore import QRunnable, QObject, Signal
 
 class ImageLoadSignals(QObject):
     loaded = Signal(str, str, bytes, bool)  # filepath, url, content, is_poster
+    failed = Signal(str, str, str, bool)
+    completed = Signal(str, str)
     finished_worker = Signal(object)        # worker object itself
 
 class ImageLoadWorker(QRunnable):
@@ -19,15 +23,27 @@ class ImageLoadWorker(QRunnable):
         self.signals = ImageLoadSignals()
 
     def run(self):
+        owned_session = None
         try:
-            try:
-                caller = self.session if self.session else requests
-                r = caller.get(self.url, timeout=10, proxies=self.proxies)
-                if r.status_code == 200:
-                    self.signals.loaded.emit(self.filepath, self.url, r.content, self.is_poster)
-            except Exception:
-                pass
+            if self.session is None:
+                owned_session = browser_requests.Session(impersonate="chrome120")
+            caller = self.session if self.session is not None else owned_session
+            parts = urlsplit(self.url)
+            referer = f"{parts.scheme}://{parts.netloc}/"
+            r = caller.get(self.url, timeout=10, proxies=self.proxies,
+                           headers={"Referer": referer, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"})
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            content_type = r.headers.get('Content-Type', '').lower()
+            if 'text/html' in content_type or not r.content:
+                raise RuntimeError("站点返回了非图片内容，可能需要验证")
+            self.signals.loaded.emit(self.filepath, self.url, r.content, self.is_poster)
+        except Exception as error:
+            self.signals.failed.emit(self.filepath, self.url, str(error), self.is_poster)
         finally:
+            if owned_session is not None:
+                owned_session.close()
+            self.signals.completed.emit(self.filepath, self.url)
             self.signals.finished_worker.emit(self)
 
 def _parse_cookie_string(cookie_string: str) -> dict:
@@ -87,28 +103,60 @@ class SearchWorker(QRunnable):
 
     def run(self):
         try:
+            errors = []
+            codes = []
+            seen = set()
+
+            # 1. 优先尝试 JAVDB 搜索
+            api = None
             try:
                 from javdb_api import JavdbAPI
-                
-                api = JavdbAPI()
-                
+                api = JavdbAPI(proxies=self.proxies)
                 if self.cookie_string:
                     cookies = _normalize_javdb_cookie_input(self.cookie_string)
                     for k, v in cookies.items():
                         api.session.cookies.set(k, v)
-                        
-                if self.proxies:
-                    api.session.proxies.update(self.proxies)
-                    
                 res = api.search_videos(self.keyword, page=self.page)
-                videos = res.get("videos", [])
-                codes = []
-                for v in videos:
-                    c = v.get("code")
-                    if c:
-                        codes.append(c.upper())
-                self.signals.finished.emit(codes, "")
+                for v in res.get("videos", []):
+                    c = str(v.get("code") or "").strip().upper()
+                    if c and c not in seen:
+                        seen.add(c)
+                        codes.append(c)
             except Exception as e:
-                self.signals.finished.emit([], str(e))
+                errors.append(f"JAVDB: {e}")
+            finally:
+                if api is not None and hasattr(api, "session"):
+                    try:
+                        api.session.close()
+                    except Exception:
+                        pass
+
+            # 2. 若 JAVDB 无结果或失败，自动降级至 JavBus 搜索（免登录）
+            if not codes:
+                bus = None
+                try:
+                    from lib.javbus_adapter import JavbusAdapter
+                    bus = JavbusAdapter(proxies=self.proxies)
+                    res = bus.search_videos(self.keyword, page=self.page)
+                    for v in res.get("videos", []):
+                        c = str(v.get("code") or "").strip().upper()
+                        if c and c not in seen:
+                            seen.add(c)
+                            codes.append(c)
+                except Exception as e:
+                    errors.append(f"JAVBUS: {e}")
+                finally:
+                    if bus is not None and hasattr(bus, "http"):
+                        try:
+                            bus.http.close()
+                        except Exception:
+                            pass
+
+            if codes:
+                self.signals.finished.emit(codes, "")
+            elif errors:
+                self.signals.finished.emit([], "；".join(errors))
+            else:
+                self.signals.finished.emit([], "")
         finally:
             self.signals.finished_worker.emit(self)

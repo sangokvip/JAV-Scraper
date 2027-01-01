@@ -1,11 +1,11 @@
 import os
 import json
 import shutil
-import requests
+from typing import Optional
 import config
 from lib import undo_journal
 from collections import OrderedDict
-from PySide6.QtCore import QThreadPool, Qt, Signal, QRunnable, QObject, QTimer
+from PySide6.QtCore import QThreadPool, Qt, QTimer
 from PySide6.QtWidgets import (
     QTableWidgetItem, QMessageBox, QFileDialog, QDialog, QVBoxLayout, 
     QHBoxLayout, QLabel, QTextEdit, QPushButton, QProgressBar, QWidget, QMenu
@@ -14,6 +14,14 @@ from PySide6.QtGui import QPixmap, QGuiApplication
 
 from gui.main_window import MainWindow
 from gui.scrape_worker import ScrapeWorker
+from gui.proxy_worker import ProxyTestWorker
+from gui.preview_helper import (
+    wrap_break,
+    parse_size_mb,
+    parse_cookie_input_to_dict,
+    build_local_title_html,
+    build_detail_title_html,
+)
 from lib.code_extractor import extract_code
 from gui.folder_cleaner import clean_empty_parent_dirs, remove_empty_dir
 from gui.task_persister import (
@@ -41,39 +49,6 @@ log = get_logger(__name__)
 VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.wmv', '.mov', '.flv', '.rmvb')
 
 
-class ProxyTestWorkerSignals(QObject):
-    finished = Signal(bool, str)
-
-class ProxyTestWorker(QRunnable):
-    def __init__(self, proxy, timeout=8):
-        super().__init__()
-        self.proxy = proxy
-        self.timeout = timeout
-        self.signals = ProxyTestWorkerSignals()
-
-    def run(self):
-        proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-        try:
-            r = requests.get("https://www.google.com", timeout=self.timeout, proxies=proxies, headers=headers)
-            if r.status_code == 200:
-                self.signals.finished.emit(True, "连接正常 (OK)")
-                return
-        except Exception:
-            pass
-
-        target_url = "https://javdb.com"
-        try:
-            r = requests.get(target_url, timeout=self.timeout, proxies=proxies, headers=headers)
-            if r.status_code in [200, 301, 302, 403]:
-                self.signals.finished.emit(True, "连接正常 (OK)")
-            else:
-                self.signals.finished.emit(False, f"连接失败: 状态码 {r.status_code}")
-        except Exception as e:
-            self.signals.finished.emit(False, "连接超时/不可用")
-
 class Controller:
     def __init__(self, view: MainWindow):
         self.view = view
@@ -91,14 +66,16 @@ class Controller:
         self.processed_parent_dirs = set()
         self.active_workers = set()
         self.running_scrape_workers = {}
-        self.image_session = requests.Session()
         # LRU 缩放图片缓存：(path_or_url, w, h) -> QPixmap，超上限淘汰最久未用项
         self.pixmap_cache = OrderedDict()
         self.pixmap_cache_max = 300
+        # 独立全分辨率原图缓存（上限更低，避免 300 张未缩放原图占用 ~1GB 内存）
+        self.raw_pixmap_cache = OrderedDict()
+        self.raw_pixmap_cache_max = 40
         self._pending_image_urls = set()  # 正在下载中的 (filepath, url)，防重复下载
         self._cleanup_prompt_showing = False
 
-        # 备份/设置写盘防抖：textChanged 每键一次全量 json.dump 会拖卡 UI
+        # 备份/设置/Cookie 写盘防抖：textChanged 每键一次全量 json.dump 会拖卡 UI
         self._save_settings_timer = QTimer()
         self._save_settings_timer.setSingleShot(True)
         self._save_settings_timer.setInterval(400)
@@ -107,6 +84,10 @@ class Controller:
         self._save_backup_timer.setSingleShot(True)
         self._save_backup_timer.setInterval(400)
         self._save_backup_timer.timeout.connect(self._do_save_backup)
+        self._save_cookie_timer = QTimer()
+        self._save_cookie_timer.setSingleShot(True)
+        self._save_cookie_timer.setInterval(400)
+        self._save_cookie_timer.timeout.connect(self._do_auto_save_cookie_config)
         # 退出时冲刷未落盘的防抖写入
         _app = QGuiApplication.instance()
         if _app is not None:
@@ -154,6 +135,10 @@ class Controller:
         self.load_settings()
         self.restore_backup_tasks()
 
+        # 启动后延迟 2.5 秒静默检查新版本（不阻塞主界面加载）
+        if self.app_settings.get("auto_check_update", True):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
+
     def save_backup(self):
         """防抖：400ms 内多次调用只落盘一次"""
         self._save_backup_timer.start()
@@ -170,17 +155,71 @@ class Controller:
         while len(cache) > self.pixmap_cache_max:
             cache.popitem(last=False)
 
+    def _set_status_cell(self, row: int, text: str):
+        """统一更新状态列：始终保持只读、附加完整悬停提示并自适应行高。"""
+        if row < 0 or row >= self.view.table.rowCount():
+            return
+        item = QTableWidgetItem(text)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        item.setToolTip(text)
+        self.view.table.setItem(row, 3, item)
+        self.view.table.resizeRowToContents(row)
+
+    @staticmethod
+    def _wrap_break(text: str) -> str:
+        return wrap_break(text)
+
+    def _refresh_preview_if_selected(self, filepath: str):
+        """若目标任务正是当前选中行，立即同步刷新右侧详情面板。"""
+        info = self.task_files.get(filepath)
+        if not info:
+            return
+        row = info.get("row", -1)
+        current_row = self.view.table.currentRow()
+        if current_row < 0:
+            selected_ranges = self.view.table.selectedRanges()
+            if selected_ranges:
+                current_row = selected_ranges[0].topRow()
+        if row >= 0 and row == current_row:
+            self._render_task_preview(filepath, info)
+
+    def _render_task_preview(self, filepath: str, info: dict):
+        detail = info.get("detail")
+        if detail:
+            is_success = TS.is_success(info.get("status", ""))
+            self.show_preview_details(detail, filepath, loaded_local=is_success)
+        else:
+            self.reset_preview_panel()
+            self.current_preview_filepath = filepath
+            self.view.lbl_info_title.setText(build_local_title_html(filepath))
+            status_display = info.get("progress_text") or TS.display_text(info.get("status", ""))
+            self.view.lbl_info_details.setText(
+                f"当前状态: {wrap_break(status_display)}\n完整路径: {wrap_break(filepath)}"
+            )
+
     def _start_image_worker(self, filepath, url, is_poster):
         """去重启动图片下载：同一 (filepath, url) 只允许一个在途 worker"""
         if (filepath, url) in self._pending_image_urls:
             return
         self._pending_image_urls.add((filepath, url))
         proxies = self.get_active_proxies()
-        worker = ImageLoadWorker(filepath, url, proxies, self.image_session, is_poster=is_poster)
+        worker = ImageLoadWorker(filepath, url, proxies, is_poster=is_poster)
+        worker.setAutoDelete(False)
         worker.signals.loaded.connect(self.on_network_image_loaded)
+        worker.signals.failed.connect(self.on_network_image_failed)
+        worker.signals.completed.connect(self.on_network_image_completed)
         worker.signals.finished_worker.connect(self.on_worker_destroyed)
         self.active_workers.add(worker)
         self.thread_pool.start(worker)
+
+    def _cache_raw_pixmap(self, key, pix):
+        """写入原图 LRU 缓存并按低上限淘汰，控制内存占用"""
+        cache = self.raw_pixmap_cache
+        if key in cache:
+            cache.move_to_end(key)
+        cache[key] = pix
+        while len(cache) > self.raw_pixmap_cache_max:
+            cache.popitem(last=False)
 
     def _flush_pending_saves(self):
         if self._save_settings_timer.isActive():
@@ -189,6 +228,9 @@ class Controller:
         if self._save_backup_timer.isActive():
             self._save_backup_timer.stop()
             self._do_save_backup()
+        if self._save_cookie_timer.isActive():
+            self._save_cookie_timer.stop()
+            self._do_auto_save_cookie_config()
 
     def restore_backup_tasks(self):
         restored = load_tasks_backup()
@@ -221,6 +263,7 @@ class Controller:
                 
             name_item = QTableWidgetItem(name_text)
             name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            name_item.setToolTip(filepath)
             self.view.table.setItem(row, 1, name_item)
 
             code_item = QTableWidgetItem(info.get("code", ""))
@@ -230,9 +273,7 @@ class Controller:
             if TS.is_running(status_text):
                 status_text = TS.WAITING
                 info["status"] = TS.WAITING
-            status_item = QTableWidgetItem(status_text)
-            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.view.table.setItem(row, 3, status_item)
+            self._set_status_cell(row, TS.display_text(status_text))
 
             self.task_files[filepath] = info
 
@@ -282,10 +323,10 @@ class Controller:
 
         # 1. 导入有号码的影片分组
         for code, file_list in grouped_files.items():
-            # 检查当前任务列表中是否已有该番号
+            # 检查当前任务列表中是否已有该番号（排除虚拟任务，避免真实视频被挂到虚拟任务下跳过整理）
             existing_primary_path = None
             for fp, info in self.task_files.items():
-                if info.get("code") == code:
+                if not fp.startswith("__virtual__:") and info.get("code") == code:
                     existing_primary_path = fp
                     break
 
@@ -299,7 +340,10 @@ class Controller:
                 row = info["row"]
                 extra_count = len(info["extra_files"])
                 name_text = f"[多分段] {os.path.basename(existing_primary_path)} (+{extra_count}个文件)"
-                self.view.table.item(row, 1).setText(name_text)
+                name_item = self.view.table.item(row, 1)
+                if name_item:
+                    name_item.setText(name_text)
+                    name_item.setToolTip(existing_primary_path)
             else:
                 # 创建新组合任务
                 file_list.sort()
@@ -317,14 +361,13 @@ class Controller:
                 name_text = f"[多分段] {os.path.basename(primary_path)} (+{extra_count}个文件)" if extra_count > 0 else os.path.basename(primary_path)
                 name_item = QTableWidgetItem(name_text)
                 name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                name_item.setToolTip(primary_path)
                 self.view.table.setItem(row, 1, name_item)
 
                 code_item = QTableWidgetItem(code)
                 self.view.table.setItem(row, 2, code_item)
 
-                status_item = QTableWidgetItem(initial_status)
-                status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.view.table.setItem(row, 3, status_item)
+                self._set_status_cell(row, initial_status)
 
                 self.task_files[primary_path] = {
                     "code": code,
@@ -346,14 +389,13 @@ class Controller:
 
             name_item = QTableWidgetItem(os.path.basename(file_path))
             name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            name_item.setToolTip(file_path)
             self.view.table.setItem(row, 1, name_item)
 
             code_item = QTableWidgetItem("")
             self.view.table.setItem(row, 2, code_item)
 
-            status_item = QTableWidgetItem(TS.CODE_MISSING)
-            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.view.table.setItem(row, 3, status_item)
+            self._set_status_cell(row, TS.CODE_MISSING)
 
             self.task_files[file_path] = {
                 "code": "",
@@ -419,12 +461,11 @@ class Controller:
                 self.view.table.setItem(row, 0, id_item)
                 name_item = QTableWidgetItem("[无本地视频: 仅刮削元数据]")
                 name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                name_item.setToolTip(virtual_path)
                 self.view.table.setItem(row, 1, name_item)
                 code_item = QTableWidgetItem(code)
                 self.view.table.setItem(row, 2, code_item)
-                status_item = QTableWidgetItem(initial_status)
-                status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                self.view.table.setItem(row, 3, status_item)
+                self._set_status_cell(row, initial_status)
 
                 self.task_files[virtual_path] = {
                     "code": code,
@@ -455,12 +496,21 @@ class Controller:
         self.active_workers.add(worker)
         
         def on_search_finished(codes, error_msg):
-            dialog.set_search_loading(False)
-            if error_msg:
-                dialog.lbl_search_status.setText(f"搜索失败: {error_msg}")
-                dialog.lbl_search_status.setStyleSheet("color: #FF453A; font-weight: bold; background-color: transparent;")
-            else:
-                dialog.add_searched_codes(codes)
+            try:
+                import shiboken6
+                if not shiboken6.isValid(dialog):
+                    return
+            except Exception:
+                pass
+            try:
+                dialog.set_search_loading(False)
+                if error_msg:
+                    dialog.lbl_search_status.setText(f"搜索失败: {error_msg}")
+                    dialog.lbl_search_status.setStyleSheet("color: #FF453A; font-weight: bold; background-color: transparent;")
+                else:
+                    dialog.add_searched_codes(codes)
+            except RuntimeError:
+                return
                 
         worker.signals.finished.connect(on_search_finished)
         worker.signals.finished_worker.connect(self.on_worker_destroyed)
@@ -470,24 +520,27 @@ class Controller:
         if item.column() == 2:
             row = item.row()
             new_code = None
+            old_code = None
             target_fp = self._fp_by_row(row)
             if target_fp:
+                old_code = self.task_files[target_fp].get("code")
                 new_code = item.text().strip().upper()
                 self.view.table.blockSignals(True)
                 item.setText(new_code)
                 self.view.table.blockSignals(False)
                 self.task_files[target_fp]["code"] = new_code
+                if new_code != old_code:
+                    self.task_files[target_fp]["detail"] = None
+                    if target_fp in self.running_scrape_workers:
+                        self._detach_worker(self.running_scrape_workers.pop(target_fp))
 
             if target_fp and new_code:
                 info = self.task_files[target_fp]
                 output_dir = self.view.path_input.text().strip()
                 new_status = TS.SCRAPING if output_dir else TS.WAITING
                 info["status"] = new_status
-
-                status_item = self.view.table.item(row, 3)
-                if status_item:
-                    status_item.setText(new_status)
-
+                self._set_status_cell(row, new_status)
+                self._refresh_preview_if_selected(target_fp)
                 self.save_backup()
 
                 if output_dir:
@@ -497,9 +550,8 @@ class Controller:
             elif target_fp:
                 info = self.task_files[target_fp]
                 info["status"] = TS.CODE_MISSING
-                status_item = self.view.table.item(row, 3)
-                if status_item:
-                    status_item.setText(TS.CODE_MISSING)
+                self._set_status_cell(row, TS.CODE_MISSING)
+                self._refresh_preview_if_selected(target_fp)
                 self.save_backup()
             self.apply_task_filter()
 
@@ -577,10 +629,67 @@ class Controller:
     def open_settings_dialog(self):
         from gui.settings_dialog import SettingsDialog
         dialog = SettingsDialog(self.view, self.app_settings)
+        dialog.check_update_requested.connect(lambda: self.check_for_updates(manual=True))
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.app_settings.update(dialog.values())
             self._apply_app_settings()
             self._do_save_settings()
+
+    def check_for_updates(self, manual: bool = False):
+        """后台检查 GitHub Release 最新版本。"""
+        from gui.update_dialog import UpdateCheckWorker
+        proxies = self.get_active_proxies()
+        worker = UpdateCheckWorker(proxies=proxies, manual=manual)
+        worker.setAutoDelete(False)
+        self.active_workers.add(worker)
+        worker.signals.finished.connect(self._on_update_check_finished)
+        worker.signals.finished_worker.connect(self.on_worker_destroyed)
+        self.thread_pool.start(worker)
+
+    def _on_update_check_finished(self, release_info: dict, error_msg: str, manual: bool):
+        from lib.updater import is_newer_version
+        from gui.update_dialog import UpdateDialog
+
+        if error_msg or not release_info:
+            if manual:
+                QMessageBox.warning(self.view, "检查更新失败", f"无法连接到 GitHub 检查更新：\n{error_msg}")
+            return
+
+        latest_ver = release_info.get("version") or release_info.get("tag_name") or ""
+        if not is_newer_version(latest_ver, config.APP_VERSION):
+            if manual:
+                QMessageBox.information(
+                    self.view, "已是最新版本",
+                    f"当前版本 v{config.APP_VERSION} 已经是最新版本。"
+                )
+            return
+
+        ignored = str(self.app_settings.get("ignored_update_version") or "").strip()
+        if not manual and ignored and ignored == latest_ver:
+            return
+
+        dlg = UpdateDialog(release_info, proxies=self.get_active_proxies(), parent=self.view)
+        dlg.ignore_version_requested.connect(self._ignore_update_version)
+        dlg.quit_for_update.connect(self._quit_for_update)
+        dlg.exec()
+
+    def _ignore_update_version(self, version: str):
+        self.app_settings["ignored_update_version"] = version
+        self._do_save_settings()
+
+    def _quit_for_update(self):
+        """更新脚本已启动，平滑停止后台任务并退出当前应用以完成覆盖重启。"""
+        from PySide6.QtWidgets import QApplication
+        for _fp, worker in list(self.running_scrape_workers.items()):
+            self._detach_worker(worker)
+        self.running_scrape_workers.clear()
+        self.scrape_pool.clear()
+        self.scrape_pool.waitForDone(1500)
+        self._flush_pending_saves()
+        self.view.confirm_close_callback = None
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _apply_app_settings(self):
         """把面板设置应用到运行时（并发池 / 全局限速器）"""
@@ -599,6 +708,8 @@ class Controller:
             "scrape_concurrency": settings.get("scrape_concurrency", 3),
             "rate_limit_interval": settings.get("rate_limit_interval", 1.0),
             "custom_player_path": settings.get("custom_player_path", ""),
+            "auto_check_update": settings.get("auto_check_update", True),
+            "ignored_update_version": settings.get("ignored_update_version", ""),
         }
         self._apply_app_settings()
         self.view.path_input.blockSignals(True)
@@ -611,24 +722,32 @@ class Controller:
         self.view.chk_custom_proxy.setChecked(settings.get("custom_proxy", False))
         self.view.proxy_input.setText(settings.get("proxy_url", "http://127.0.0.1:10808"))
 
-    def get_active_proxies(self) -> dict or None:
+    def get_active_proxies(self) -> Optional[dict]:
         if self.view.chk_custom_proxy.isChecked():
             proxy = self.view.proxy_input.text().strip()
             return {"http": proxy, "https": proxy} if proxy else None
         return None
 
     def _confirm_close(self) -> bool:
-        """窗口关闭前拦截：任务进行中需用户二次确认。"""
+        """窗口关闭前拦截：任务进行中需用户二次确认；确认退出后取消后台任务并等待收尾。"""
         running = sum(1 for info in self.task_files.values()
                       if TS.is_running(info.get("status", "")))
-        if not running:
-            return True
-        reply = QMessageBox.question(
-            self.view, "任务进行中",
-            f"仍有 {running} 个任务正在执行，强行退出可能留下未完成的文件。\n确定退出吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        return reply == QMessageBox.StandardButton.Yes
+        if running:
+            reply = QMessageBox.question(
+                self.view, "任务进行中",
+                f"仍有 {running} 个任务正在执行，强行退出可能留下未完成的文件。\n确定退出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+
+        for _fp, worker in list(self.running_scrape_workers.items()):
+            self._detach_worker(worker)
+        self.running_scrape_workers.clear()
+        self.scrape_pool.clear()
+        self.scrape_pool.waitForDone(2000)
+        self._flush_pending_saves()
+        return True
 
     def _fp_by_row(self, row):
         """按表格行号反查任务 filepath，找不到返回 None"""
@@ -678,6 +797,9 @@ class Controller:
         self.view.table.setRowCount(0)
         self.task_files.clear()
         self.pixmap_cache.clear()
+        self.raw_pixmap_cache.clear()
+        self._pending_image_urls.clear()
+        self.processed_parent_dirs.clear()
         self.current_preview_filepath = None
         self.reset_preview_panel()
         self.save_backup()
@@ -687,7 +809,8 @@ class Controller:
         selected_rows = set()
         for range_obj in self.view.table.selectedRanges():
             for r in range(range_obj.topRow(), range_obj.bottomRow() + 1):
-                selected_rows.add(r)
+                if not self.view.table.isRowHidden(r):
+                    selected_rows.add(r)
                 
         if not selected_rows:
             return
@@ -733,7 +856,8 @@ class Controller:
         selected_rows = set()
         for range_obj in self.view.table.selectedRanges():
             for r in range(range_obj.topRow(), range_obj.bottomRow() + 1):
-                selected_rows.add(r)
+                if not self.view.table.isRowHidden(r):
+                    selected_rows.add(r)
                 
         if row not in selected_rows:
             self.view.table.selectRow(row)
@@ -846,7 +970,8 @@ class Controller:
                 f"本地播放服务启动失败：{e}\n\n源码运行请先安装 flask：pip install flask")
             return
         import webbrowser
-        webbrowser.open(f"http://127.0.0.1:{port}/?code={info['code']}")
+        from urllib.parse import quote
+        webbrowser.open(f"http://127.0.0.1:{port}/?code={quote(info['code'], safe='')}")
 
     def undo_organize(self, filepath):
         """按整理日志回滚：文件移回原位置，删除生成的元数据，状态退回已刮削。"""
@@ -911,11 +1036,13 @@ class Controller:
             except OSError:
                 pass
 
-        undo_journal.delete(info["code"])
+        if not errors:
+            undo_journal.delete(info["code"])
         info["status"] = TS.SCRAPED
         row = info.get("row", -1)
         if 0 <= row < self.view.table.rowCount():
-            self.view.table.setItem(row, 3, QTableWidgetItem(TS.SCRAPED))
+            self._set_status_cell(row, TS.SCRAPED)
+        self._refresh_preview_if_selected(filepath)
         self.save_backup()
         self.apply_task_filter()
 
@@ -945,7 +1072,7 @@ class Controller:
                     return
             QMessageBox.warning(self.view, "提示", "归档目录尚未创建。")
 
-    def get_organized_video_path(self, filepath) -> str or None:
+    def get_organized_video_path(self, filepath) -> Optional[str]:
         info = self.task_files.get(filepath)
         if not info or not info.get("detail"):
             return None
@@ -979,7 +1106,8 @@ class Controller:
                 continue
 
             info["status"] = TS.SCRAPING
-            self.view.table.setItem(info["row"], 3, QTableWidgetItem(TS.SCRAPING))
+            self._set_status_cell(info["row"], TS.SCRAPING)
+            self._refresh_preview_if_selected(fp)
             
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=True)
             self.start_worker(worker)
@@ -1014,8 +1142,11 @@ class Controller:
         
         for fp in todo_files:
             info = self.task_files.get(fp)
+            if not info:
+                continue
             info["status"] = TS.ORGANIZING
-            self.view.table.setItem(info["row"], 3, QTableWidgetItem(TS.ORGANIZING))
+            self._set_status_cell(info["row"], TS.ORGANIZING)
+            self._refresh_preview_if_selected(fp)
             
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=False, 
                                  cached_detail=info["detail"], extra_files=info.get("extra_files", []),
@@ -1025,7 +1156,7 @@ class Controller:
         self.save_backup()
         self.apply_task_filter()
 
-    def _scan_organized_index_with_progress(self, output_dir: str) -> dict or None:
+    def _scan_organized_index_with_progress(self, output_dir: str):
         """
         后台线程扫描归档目录建立 {番号: 路径} 索引，
         前台弹可取消的进度框保持 UI 响应。用户取消返回 None。
@@ -1047,12 +1178,16 @@ class Controller:
             state["total"] = total
 
         def work():
-            result.update(build_organized_code_index(
-                output_dir,
-                cancel_check=lambda: state["cancelled"],
-                progress=on_progress,
-            ))
-            state["done"] = True
+            try:
+                result.update(build_organized_code_index(
+                    output_dir,
+                    cancel_check=lambda: state["cancelled"],
+                    progress=on_progress,
+                ))
+            except Exception as e:
+                log.error("防重预检扫描目录失败 (%s): %s", output_dir, e)
+            finally:
+                state["done"] = True
 
         threading.Thread(target=work, daemon=True).start()
         while not state["done"]:
@@ -1067,7 +1202,7 @@ class Controller:
         dlg.close()
         return result
 
-    def pre_check_conflicts_and_prompt(self, file_paths: list, output_dir: str) -> str or None:
+    def pre_check_conflicts_and_prompt(self, file_paths: list, output_dir: str) -> Optional[str]:
         """
         进行整理前的番号归档防重冲突校验。
         """
@@ -1151,9 +1286,12 @@ class Controller:
 
         proxies = self.get_active_proxies()
         for fp in todo_files:
-            info = self.task_files[fp]
+            info = self.task_files.get(fp)
+            if not info:
+                continue
             info["status"] = TS.SCRAPING
-            self.view.table.setItem(info["row"], 3, QTableWidgetItem(TS.SCRAPING))
+            self._set_status_cell(info["row"], TS.SCRAPING)
+            self._refresh_preview_if_selected(fp)
 
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=True,
                                  force_refresh=rescrape_confirmed)
@@ -1210,9 +1348,12 @@ class Controller:
         write_sub_tag = self.view.chk_subtitle_tag.isChecked()
 
         for fp in todo_files:
-            info = self.task_files[fp]
+            info = self.task_files.get(fp)
+            if not info:
+                continue
             info["status"] = TS.ORGANIZING
-            self.view.table.setItem(info["row"], 3, QTableWidgetItem(TS.ORGANIZING))
+            self._set_status_cell(info["row"], TS.ORGANIZING)
+            self._refresh_preview_if_selected(fp)
 
             worker = ScrapeWorker(fp, info["code"], output_dir, "javdb", proxies, only_scrape=False, 
                                  cached_detail=info["detail"], extra_files=info.get("extra_files", []),
@@ -1239,7 +1380,8 @@ class Controller:
         info["status"] = TS.STARTED
         try:
             self.view.table.removeCellWidget(row, 3)
-            self.view.table.setItem(row, 3, QTableWidgetItem(TS.STARTED))
+            self._set_status_cell(row, TS.STARTED)
+            self._refresh_preview_if_selected(filepath)
             self.save_backup()
             self.apply_task_filter()
         except Exception as e:
@@ -1265,7 +1407,7 @@ class Controller:
                 
                 widget = self.view.table.cellWidget(row, 3)
                 if not widget:
-                    self.view.table.setItem(row, 3, QTableWidgetItem(""))
+                    self._set_status_cell(row, "")
                     widget = QWidget()
                     layout = QVBoxLayout(widget)
                     layout.setContentsMargins(5, 2, 5, 2)
@@ -1307,7 +1449,8 @@ class Controller:
                         bar.setValue(current)
             else:
                 self.view.table.removeCellWidget(row, 3)
-                self.view.table.setItem(row, 3, QTableWidgetItem(message))
+                self._set_status_cell(row, message)
+                self._refresh_preview_if_selected(filepath)
         except Exception as e:
             log.error(f"Error on_worker_progress: {e}")
 
@@ -1317,16 +1460,10 @@ class Controller:
         self.task_files[filepath]["detail"] = detail
         
         self.save_backup()
-
-        selected_ranges = self.view.table.selectedRanges()
-        if selected_ranges:
-            current_row = selected_ranges[0].topRow()
-            row = self.task_files[filepath].get("row", -1)
-            if row == current_row and 0 <= row < self.view.table.rowCount():
-                try:
-                    self.show_preview_details(detail, filepath)
-                except Exception as e:
-                    log.error(f"Error show_preview_details in preview_loaded: {e}")
+        try:
+            self._refresh_preview_if_selected(filepath)
+        except Exception as e:
+            log.error(f"Error show_preview_details in preview_loaded: {e}")
 
     def on_worker_finished(self, filepath, status):
         if filepath not in self.task_files:
@@ -1339,12 +1476,7 @@ class Controller:
                 info.pop("progress_text", None)
                 if status == "success":
                     info["status"] = TS.ORGANIZED
-                    self.view.table.setItem(row, 3, QTableWidgetItem(TS.display_text(TS.ORGANIZED)))
-                    
-                    selected_ranges = self.view.table.selectedRanges()
-                    if selected_ranges and selected_ranges[0].topRow() == row:
-                        detail = info["detail"]
-                        self.show_preview_details(detail, filepath, loaded_local=True)
+                    self._set_status_cell(row, TS.display_text(TS.ORGANIZED))
                     
                     if not filepath.startswith("__virtual__:"):
                         parent_dir = os.path.dirname(filepath)
@@ -1354,19 +1486,15 @@ class Controller:
                             self.processed_parent_dirs.add(os.path.dirname(extra_f))
                 elif status == "scrape_success":
                     info["status"] = TS.SCRAPED
-                    self.view.table.setItem(row, 3, QTableWidgetItem(TS.SCRAPED))
-                    
-                    selected_ranges = self.view.table.selectedRanges()
-                    if selected_ranges and selected_ranges[0].topRow() == row:
-                        detail = info["detail"]
-                        self.show_preview_details(detail, filepath, loaded_local=False)
+                    self._set_status_cell(row, TS.SCRAPED)
                 elif status == "cancelled":
                     info["status"] = TS.CANCELLED
-                    self.view.table.setItem(row, 3, QTableWidgetItem(TS.CANCELLED))
+                    self._set_status_cell(row, TS.CANCELLED)
                 else:
                     info["status"] = TS.failed(status)
-                    self.view.table.setItem(row, 3, QTableWidgetItem(TS.display_text(info["status"])))
-                
+                    self._set_status_cell(row, TS.display_text(info["status"]))
+
+                self._refresh_preview_if_selected(filepath)
                 self.save_backup()
                 self.apply_task_filter()
             except Exception as e:
@@ -1424,33 +1552,16 @@ class Controller:
             self.reset_preview_panel()
             return
 
-        detail = info["detail"]
-        if detail:
-            is_success = TS.is_success(info["status"])
-            self.show_preview_details(detail, filepath, loaded_local=is_success)
-        else:
-            self.reset_preview_panel()
-            self.view.lbl_info_title.setText(
-                f"<div style='margin-top: 10px;'>"
-                f"  <span style='color: #748297; font-size: 11px; font-weight: bold; background-color: #F0F2F5; padding: 2px 6px; border-radius: 3px;'>本地影片</span>"
-                f"  <div style='color: #1A1C2E; font-size: 13px; font-weight: bold; margin-top: 6px; line-height: 1.35;'>{os.path.basename(filepath)}</div>"
-                f"</div>"
-            )
-            self.view.lbl_info_details.setText(f"当前状态: {info['status']}\n完整路径: {filepath}")
+        self._render_task_preview(filepath, info)
 
     def show_preview_details(self, detail: dict, filepath: str, loaded_local: bool = False):
         self.current_preview_filepath = filepath
         code = detail.get("code", "")
         title = detail.get("title", "")
-        self.view.lbl_info_title.setText(
-            f"<div style='margin-top: 10px;'>"
-            f"  <span style='color: #FF5924; font-size: 11px; font-weight: bold; background-color: #FFF1F1; padding: 3px 10px; border-radius: 12px; border: 1.5px solid #FF5924;'>{code}</span>"
-            f"  <div style='color: #1A1C2E; font-family: Lora, Georgia, serif; font-style: italic; font-size: 15px; font-weight: 500; margin-top: 10px; line-height: 1.35;'>{title}</div>"
-            f"</div>"
-        )
+        self.view.lbl_info_title.setText(build_detail_title_html(code, title))
 
         actors_str = ", ".join(detail.get("actors", [])) or "无"
-        studio_str = detail.get("series", "") or detail.get("maker", "") or detail.get("publisher", "") or "无"
+        studio_str = detail.get("maker", "") or detail.get("publisher", "") or detail.get("producer", "") or detail.get("series", "") or "无"
         date_str = detail.get("date", "") or "无"
         
         info_details_text = (
@@ -1463,15 +1574,15 @@ class Controller:
                 output_dir = self.view.path_input.text().strip()
                 tmpl = self.view.tmpl_input.text().strip()
                 target_folder = format_target_path(tmpl, output_dir, code, detail)
-                info_details_text += f"整理后路径: {target_folder}\n\n"
+                info_details_text += f"整理后路径: {self._wrap_break(target_folder)}\n\n"
             else:
-                info_details_text += f"原文件路径: {filepath}\n\n"
+                info_details_text += f"原文件路径: {self._wrap_break(filepath)}\n\n"
                 # 显示附加的分段信息
                 extra_files = self.task_files[filepath].get("extra_files", [])
                 if extra_files:
                     info_details_text += f"包含其他分段 ({len(extra_files)}个):\n"
                     for ext_f in extra_files:
-                        info_details_text += f"  - {os.path.basename(ext_f)}\n"
+                        info_details_text += f"  - {self._wrap_break(os.path.basename(ext_f))}\n"
                     info_details_text += "\n"
             
         info_details_text += f"标签: {', '.join(detail.get('tags', []))}"
@@ -1482,8 +1593,15 @@ class Controller:
         self.view.table_magnet.setRowCount(0)
         
         magnets = detail.get("magnets", [])
+        self.view.lbl_magnet_title.setText(
+            "磁力链接获取失败: " + detail['magnet_error'] if detail.get('magnet_error') else
+            ("磁力链接 (点击复制):" if magnets else "磁力链接: 暂无资源"))
         import re
         for mag in magnets:
+            if isinstance(mag, str):
+                mag = {"magnet": mag, "size_text": "未知大小"}
+            elif not isinstance(mag, dict):
+                continue
             row = self.view.table_magnet.rowCount()
             self.view.table_magnet.insertRow(row)
 
@@ -1635,8 +1753,8 @@ class Controller:
                         lbl.setPixmap(self.pixmap_cache[cache_key])
                         
                         raw_key = (url, "raw")
-                        if raw_key in self.pixmap_cache:
-                            lbl.pixmap_data = self.pixmap_cache[raw_key]
+                        if raw_key in self.raw_pixmap_cache:
+                            lbl.pixmap_data = self.raw_pixmap_cache[raw_key]
                         else:
                             lbl.pixmap_data = self.pixmap_cache[cache_key]
                             
@@ -1645,36 +1763,49 @@ class Controller:
                     else:
                         self._start_image_worker(filepath, url, is_poster=False)
 
+    def on_network_image_completed(self, filepath, url):
+        # 无论成功、HTTP 错误还是超时，都解除去重锁，允许切回/重试。
+        self._pending_image_urls.discard((filepath, url))
+
+    def on_network_image_failed(self, filepath, url, message, is_poster):
+        log.warning("图片加载失败 %s: %s", url, message)
+        if self.current_preview_filepath == filepath and is_poster:
+            detail = self.task_files.get(filepath, {}).get("detail") or {}
+            if detail.get("cover_url") == url:
+                self.view.lbl_cover.setText(f"海报加载失败: {message}")
+
     def on_network_image_loaded(self, filepath, url, data, is_poster):
         self._pending_image_urls.discard((filepath, url))
         if self.current_preview_filepath == filepath:
             pix = QPixmap()
             pix.loadFromData(data)
-            if not pix.isNull():
-                if is_poster:
-                    w, h = self.view.lbl_cover.width(), self.view.lbl_cover.height()
-                    scaled_pix = pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                    self._cache_pixmap((url, w, h), scaled_pix)
-                    self.view.lbl_cover.setPixmap(scaled_pix)
-                else:
-                    h_target = 90
-                    cache_key = (url, h_target)
-                    raw_key = (url, "raw")
+            if pix.isNull():
+                self.on_network_image_failed(filepath, url, "图片解码失败", is_poster)
+                return
+            if is_poster:
+                w, h = self.view.lbl_cover.width(), self.view.lbl_cover.height()
+                scaled_pix = pix.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                self._cache_pixmap((url, w, h), scaled_pix)
+                self.view.lbl_cover.setPixmap(scaled_pix)
+            else:
+                h_target = 90
+                cache_key = (url, h_target)
+                raw_key = (url, "raw")
 
-                    # 缓存里已有说明该 URL 的剧照标签已渲染过（并发 worker / 切回视图），避免重复添加
-                    if cache_key in self.pixmap_cache:
-                        return
+                # 缓存里已有说明该 URL 的剧照标签已渲染过（并发 worker / 切回视图），避免重复添加
+                if cache_key in self.pixmap_cache:
+                    return
 
-                    self._cache_pixmap(raw_key, pix)
-                    scaled_pix = pix.scaledToHeight(h_target, Qt.TransformationMode.SmoothTransformation)
-                    self._cache_pixmap(cache_key, scaled_pix)
+                self._cache_raw_pixmap(raw_key, pix)
+                scaled_pix = pix.scaledToHeight(h_target, Qt.TransformationMode.SmoothTransformation)
+                self._cache_pixmap(cache_key, scaled_pix)
 
-                    lbl = ClickableLabel()
-                    lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-                    lbl.setPixmap(scaled_pix)
-                    lbl.pixmap_data = pix
-                    lbl.clicked.connect(self.show_zoomed_image)
-                    self.view.samples_layout.addWidget(lbl)
+                lbl = ClickableLabel()
+                lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                lbl.setPixmap(scaled_pix)
+                lbl.pixmap_data = pix
+                lbl.clicked.connect(self.show_zoomed_image)
+                self.view.samples_layout.addWidget(lbl)
 
     def show_zoomed_image(self, clicked_label):
         pixmaps = []
@@ -1692,6 +1823,7 @@ class Controller:
             dialog.exec()
 
     def reset_preview_panel(self):
+        self.current_preview_filepath = None
         self.view.lbl_cover.setText("选择影片以预览海报")
         self.view.lbl_cover.setPixmap(QPixmap())
         self.view.lbl_info_title.setText(
@@ -1699,6 +1831,7 @@ class Controller:
         )
         self.view.lbl_info_details.setText("制片商: -\n发行日期: -\n演员: -")
         self.view.table_magnet.setRowCount(0)
+        self.view.lbl_magnet_title.setText("磁力链接 (点击复制):")
         
         if hasattr(self.view, "samples_layout"):
             while self.view.samples_layout.count():
@@ -1708,32 +1841,17 @@ class Controller:
                     widget.deleteLater()
 
     def _parse_size_mb(self, size_str) -> float:
-        if not size_str:
-            return 0.0
-        import re
-        s = size_str.upper().strip()
-        match = re.match(r'^(\d+(?:\.\d+)?)\s*(GB|MB|KB|B|G|M|K)?', s)
-        if not match:
-            return 0.0
-        num = float(match.group(1))
-        unit = match.group(2)
-        if unit in ('GB', 'G'):
-            return num * 1024.0
-        elif unit in ('MB', 'M'):
-            return num
-        elif unit in ('KB', 'K'):
-            return num / 1024.0
-        elif unit == 'B':
-            return num / (1024.0 * 1024.0)
-        return num
+        return parse_size_mb(size_str)
 
     def test_proxy_connection(self):
         proxy = self.view.proxy_input.text().strip()
-        self.view.lbl_proxy_status.setText("正在测试连接...")
+        self.view.lbl_proxy_status.setText("正在测试 JAVDB 连通性...")
         self.view.lbl_proxy_status.setStyleSheet("color: #E5C158;")
         self.view.btn_test_proxy.setEnabled(False)
 
         worker = ProxyTestWorker(proxy)
+        worker.setAutoDelete(False)
+        self.active_workers.add(worker)
 
         def on_test_finished(success, msg):
             self.view.lbl_proxy_status.setText(msg)
@@ -1741,10 +1859,15 @@ class Controller:
                 self.view.lbl_proxy_status.setStyleSheet("color: #34C759;")
             else:
                 self.view.lbl_proxy_status.setStyleSheet("color: #FF453A;")
-            self.view.btn_test_proxy.setEnabled(True)
+            self.view.btn_test_proxy.setEnabled(self.view.chk_custom_proxy.isChecked())
 
         worker.signals.finished.connect(on_test_finished)
+        worker.signals.finished_worker.connect(self.on_worker_destroyed)
         self.thread_pool.start(worker)
+
+    @staticmethod
+    def _parse_cookie_input_to_dict(cookie_str: str) -> dict:
+        return parse_cookie_input_to_dict(cookie_str)
 
     def load_cookie_config(self):
         cookie_path = config.COOKIE_FILE
@@ -1752,10 +1875,11 @@ class Controller:
             try:
                 with open(cookie_path, 'r', encoding='utf-8') as f:
                     cookies_data = json.load(f)
-                    cookie_str = "; ".join([f"{k}={v}" for k, v in cookies_data.items()])
-                    self.view.cookie_input.setText(cookie_str)
-            except:
-                pass
+                    if isinstance(cookies_data, dict):
+                        cookie_str = "; ".join([f"{k}={v}" for k, v in cookies_data.items()])
+                        self.view.cookie_input.setText(cookie_str)
+            except Exception as e:
+                log.warning("加载本地 Cookie 配置失败: %s", e)
 
     def save_cookie_config(self):
         cookie_str = self.view.cookie_input.text().strip()
@@ -1763,12 +1887,7 @@ class Controller:
             QMessageBox.information(self.view, "提示", "Cookie 为空")
             return
             
-        cookies_dict = {}
-        for item in cookie_str.split(";"):
-            item = item.strip()
-            if "=" in item:
-                k, v = item.split("=", 1)
-                cookies_dict[k.strip()] = v.strip()
+        cookies_dict = self._parse_cookie_input_to_dict(cookie_str)
 
         cookie_path = config.COOKIE_FILE
         try:
@@ -1779,14 +1898,12 @@ class Controller:
             QMessageBox.critical(self.view, "错误", f"Cookie 保存失败: {e}")
 
     def auto_save_cookie_config(self):
+        """防抖自动保存 Cookie，避免每次按键同步写盘"""
+        self._save_cookie_timer.start()
+
+    def _do_auto_save_cookie_config(self):
         cookie_str = self.view.cookie_input.text().strip()
-        cookies_dict = {}
-        if cookie_str:
-            for item in cookie_str.split(";"):
-                item = item.strip()
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    cookies_dict[k.strip()] = v.strip()
+        cookies_dict = self._parse_cookie_input_to_dict(cookie_str)
         
         cookie_path = config.COOKIE_FILE
         try:
@@ -1805,9 +1922,8 @@ class Controller:
             if TS.is_failed(status):
                 info["status"] = TS.WAITING
                 row = info["row"]
-                status_item = self.view.table.item(row, 3)
-                if status_item:
-                    status_item.setText(TS.WAITING)
+                self._set_status_cell(row, TS.WAITING)
+                self._refresh_preview_if_selected(fp)
                 (organize_fps if info.get("detail") else scrape_fps).append(fp)
 
         if not scrape_fps and not organize_fps:

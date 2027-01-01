@@ -5,6 +5,7 @@
 
 import json
 import os
+import threading
 from typing import Optional, Dict, Any
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .platform import Platform
 from .base_adapter import BaseAdapter
 from .javdb_adapter import JavdbAdapter
 from .jav321_adapter import Jav321Adapter
+from .javbus_adapter import JavbusAdapter
 
 
 class AdapterFactory:
@@ -20,10 +22,22 @@ class AdapterFactory:
     _adapters = {
         Platform.JAVDB: JavdbAdapter,
         Platform.JAV321: Jav321Adapter,
+        Platform.JAVBUS: JavbusAdapter,
     }
     
     _instances: Dict[Platform, BaseAdapter] = {}
     _instance_params: Dict[Platform, str] = {}
+    _lock = threading.RLock()
+
+    @staticmethod
+    def _close_adapter_session(adapter: BaseAdapter):
+        for attr in ('session', 'http'):
+            sess = getattr(adapter, attr, None) or getattr(getattr(adapter, 'api', None), attr, None)
+            if sess and hasattr(sess, 'close'):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
     @classmethod
     def get_adapter(cls, platform: Platform, existing_tags: list = None, **kwargs) -> BaseAdapter:
@@ -38,27 +52,30 @@ class AdapterFactory:
         Returns:
             适配器实例
         """
-        # 缓存键纳入构造参数指纹：用户改代理/域名后必须重建实例，
-        # 否则命中旧缓存时新参数被静默丢弃
+        # 缓存键纳入构造参数指纹：用户改代理/域名/标签后必须重建实例
         try:
-            params_key = json.dumps({'existing_tags_len': len(existing_tags or []), **kwargs},
+            tags_key = sorted(str(t) for t in (existing_tags or []))
+            params_key = json.dumps({'existing_tags': tags_key, **kwargs},
                                     sort_keys=True, default=str)
         except TypeError:
             params_key = str(kwargs)
 
-        if platform in cls._instances and cls._instance_params.get(platform) == params_key:
-            return cls._instances[platform]
+        with cls._lock:
+            if platform in cls._instances and cls._instance_params.get(platform) == params_key:
+                return cls._instances[platform]
 
-        adapter_class = cls._adapters.get(platform)
-        if not adapter_class:
-            raise ValueError(f"不支持的平台: {platform}")
+            adapter_class = cls._adapters.get(platform)
+            if not adapter_class:
+                raise ValueError(f"不支持的平台: {platform}")
 
-        # 创建新实例（参数变化时覆盖旧实例）
-        adapter = adapter_class(existing_tags=existing_tags, **kwargs)
-        cls._instances[platform] = adapter
-        cls._instance_params[platform] = params_key
+            old_adapter = cls._instances.get(platform)
+            adapter = adapter_class(existing_tags=existing_tags, **kwargs)
+            cls._instances[platform] = adapter
+            cls._instance_params[platform] = params_key
+            if old_adapter is not None:
+                cls._close_adapter_session(old_adapter)
 
-        return adapter
+            return adapter
     
     @classmethod
     def get_adapter_by_name(cls, platform_name: str, existing_tags: list = None, **kwargs) -> BaseAdapter:
@@ -123,12 +140,17 @@ class AdapterFactory:
         Args:
             platform: 平台类型，如果为None则清除所有实例
         """
-        if platform is None:
-            cls._instances.clear()
-            cls._instance_params.clear()
-        elif platform in cls._instances:
-            del cls._instances[platform]
-            cls._instance_params.pop(platform, None)
+        with cls._lock:
+            if platform is None:
+                for old in list(cls._instances.values()):
+                    cls._close_adapter_session(old)
+                cls._instances.clear()
+                cls._instance_params.clear()
+            elif platform in cls._instances:
+                old = cls._instances.pop(platform, None)
+                cls._instance_params.pop(platform, None)
+                if old is not None:
+                    cls._close_adapter_session(old)
     
     @classmethod
     def get_supported_platforms(cls) -> list:

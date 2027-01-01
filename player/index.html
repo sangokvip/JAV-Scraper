@@ -439,9 +439,13 @@
         
         function showStatus(message, type) {
             const statusEl = document.getElementById('status');
-            statusEl.innerHTML = type === 'loading' 
-                ? `<span class="spinner"></span>${message}` 
-                : message;
+            statusEl.textContent = '';
+            if (type === 'loading') {
+                const spinner = document.createElement('span');
+                spinner.className = 'spinner';
+                statusEl.appendChild(spinner);
+            }
+            statusEl.appendChild(document.createTextNode(String(message || '')));
             statusEl.className = 'status ' + type;
         }
         
@@ -464,7 +468,7 @@
             showStatus(`正在从 ${sourceName} 搜索 ${avid} ...`, 'loading');
             
             try {
-                const response = await fetch(`/api/extract/${avid}?source=${currentSource}`);
+                const response = await fetch(`/api/extract/${encodeURIComponent(avid)}?source=${encodeURIComponent(currentSource)}`);
                 const data = await response.json();
                 
                 if (data.error) {

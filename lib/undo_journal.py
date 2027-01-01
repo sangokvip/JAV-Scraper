@@ -7,9 +7,13 @@
 import json
 import os
 import re
+import tempfile
 import time
 
 import config
+from lib.logger import get_logger
+
+log = get_logger(__name__)
 
 JOURNAL_DIR = config.DATA_DIR / "undo_journal"
 
@@ -20,18 +24,30 @@ def _journal_path(code: str):
 
 
 def save(code: str, record: dict):
+    tmp_path = None
     try:
         JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
         record = dict(record)
         record["saved_at"] = time.time()
         path = _journal_path(code)
-        tmp = str(path) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(JOURNAL_DIR),
+            prefix=path.stem + ".", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
             json.dump(record, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception:
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except Exception as e:
         # 日志写失败只损失撤销能力，不应中断整理主流程
-        pass
+        log.warning("写入撤销日志失败 (%s): %s", code, e)
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def load(code: str):

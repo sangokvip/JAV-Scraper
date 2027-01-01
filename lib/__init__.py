@@ -1,155 +1,55 @@
 """
-JAVDB API 库
-提供统一的接口访问 JAVDB 和 JavBus 平台
-
-================================================================================
-================================ 7个核心 API ===================================
-================================================================================
-
-1. search_actor_works(actor_id, start=0, end=20, platform=None)
-   搜索演员的作品ID列表（支持起始/结束个数，平台选择）
-
-2. get_video_detail(video_id, platform=None)
-   通过作品ID获取作品详细信息（平台选择）
-
-3. download_video_images(video_id, output_dir, platform=None)
-   通过作品ID下载高清预览图和封面（平台选择）
-
-4. search_videos_by_tags(tag_names, start=0, end=20, platform=None)
-   通过标签内容搜索作品ID列表（多标签，起始/结束个数，平台选择）
-
-5. get_user_lists()
-   搜索已登录用户的所有清单名称（仅javdb）
-
-6. get_list_works(list_id, start=0, end=20)
-   在某清单中搜索作品ID列表（起始/结束个数，仅javdb）
-
-7. login()
-   支持登录（仅javdb）
-
-使用示例:
-    >>> from lib import (
-    ...     search_actor_works,
-    ...     get_video_detail,
-    ...     download_video_images,
-    ...     search_videos_by_tags,
-    ...     get_user_lists,
-    ...     get_list_works,
-    ...     login
-    ... )
-    
-    >>> # 1. 获取演员作品
-    >>> works = search_actor_works("0R1n3", start=0, end=20)
-    
-    >>> # 2. 获取作品详情
-    >>> detail = get_video_detail("YwG8Ve")
-    
-    >>> # 3. 下载图片
-    >>> result = download_video_images("YwG8Ve", output_dir="./images")
-    
-    >>> # 4. 标签搜索
-    >>> works = search_videos_by_tags(["美少女", "水手服"], start=0, end=20)
-    
-    >>> # 5. 获取用户清单
-    >>> lists = get_user_lists()
-    
-    >>> # 6. 获取清单作品
-    >>> works = get_list_works("0W97k", start=0, end=20)
-    
-    >>> # 7. 登录
-    >>> success = login()
+JAVDB API 库（PEP 562 按需延迟导出，避免 GUI 启动时无谓加载未使用的旧模块与循环导入）。
 """
+import importlib
 
-# 核心类
-from javdb_api import JavdbAPI
-
-# 适配器
-from .adapter_factory import AdapterFactory
-from .base_adapter import BaseAdapter
-from .javdb_adapter import JavdbAdapter
-
-# ================================================================================
-# =============================== 7个核心 API 接口 ================================
-# ================================================================================
-
-from .external_api import (
-    # 核心功能1: 搜索演员作品
-    search_actor_works,
-    # 核心功能2: 获取作品详情
-    get_video_detail,
-    # 核心功能3: 下载作品图片
-    download_video_images,
-    # 核心功能4: 标签搜索
-    search_videos_by_tags,
-    # 核心功能5: 获取用户清单
-    get_user_lists,
-    # 核心功能6: 获取清单作品
-    get_list_works,
-    # 核心功能7: 登录
-    login,
-)
-
-# 其他 API 接口
-from .external_api import (
-    search_videos,
-    get_video_by_code,
-    get_movie_magnets,
-    search_actor,
-    get_actor_works,
-    get_tag_works,
-    search_by_tags,
-    convert_to_standard_format,
-    get_stats,
-    get_supported_platforms,
-    set_default_platform,
-    get_adapter,
-)
-
-# 工具类
-from .crypto_utils import CryptoUtils, DEFAULT_KEY
-from .login import JavdbLogin, login as _login_internal, ensure_login
-from .auto_login import AutoLogin, auto_login as _auto_login_internal
-from .platform import Platform, add_platform_prefix, get_platform_by_name, remove_platform_prefix
-
-__all__ = [
+_LAZY_EXPORTS = {
     # 核心类
-    'JavdbAPI',
-    
+    'JavdbAPI': ('javdb_api', 'JavdbAPI'),
     # 适配器
-    'AdapterFactory',
-    'BaseAdapter',
-    'JavdbAdapter',
-    
-    # ==================== 7个核心 API 接口 ====================
-    'search_actor_works',      # 核心功能1: 搜索演员作品
-    'get_video_detail',        # 核心功能2: 获取作品详情
-    'download_video_images',   # 核心功能3: 下载作品图片
-    'search_videos_by_tags',   # 核心功能4: 标签搜索
-    'get_user_lists',          # 核心功能5: 获取用户清单
-    'get_list_works',          # 核心功能6: 获取清单作品
-    'login',                   # 核心功能7: 登录
-    
-    # 其他 API 接口
-    'search_videos',
-    'get_video_by_code',
-    'get_movie_magnets',
-    'search_actor',
-    'get_actor_works',
-    'get_tag_works',
-    'search_by_tags',
-    'convert_to_standard_format',
-    'get_stats',
-    'get_supported_platforms',
-    'set_default_platform',
-    'get_adapter',
-    
+    'AdapterFactory': ('lib.adapter_factory', 'AdapterFactory'),
+    'BaseAdapter': ('lib.base_adapter', 'BaseAdapter'),
+    'JavdbAdapter': ('lib.javdb_adapter', 'JavdbAdapter'),
+    'JavbusAdapter': ('lib.javbus_adapter', 'JavbusAdapter'),
+    # 外部 API 接口
+    'search_actor_works': ('lib.external_api', 'search_actor_works'),
+    'get_video_detail': ('lib.external_api', 'get_video_detail'),
+    'download_video_images': ('lib.external_api', 'download_video_images'),
+    'search_videos_by_tags': ('lib.external_api', 'search_videos_by_tags'),
+    'get_user_lists': ('lib.external_api', 'get_user_lists'),
+    'get_list_works': ('lib.external_api', 'get_list_works'),
+    'login': ('lib.external_api', 'login'),
+    'search_videos': ('lib.external_api', 'search_videos'),
+    'get_video_by_code': ('lib.external_api', 'get_video_by_code'),
+    'get_movie_magnets': ('lib.external_api', 'get_movie_magnets'),
+    'search_actor': ('lib.external_api', 'search_actor'),
+    'get_actor_works': ('lib.external_api', 'get_actor_works'),
+    'get_tag_works': ('lib.external_api', 'get_tag_works'),
+    'search_by_tags': ('lib.external_api', 'search_by_tags'),
+    'convert_to_standard_format': ('lib.external_api', 'convert_to_standard_format'),
+    'get_stats': ('lib.external_api', 'get_stats'),
+    'get_supported_platforms': ('lib.external_api', 'get_supported_platforms'),
+    'set_default_platform': ('lib.external_api', 'set_default_platform'),
+    'get_adapter': ('lib.external_api', 'get_adapter'),
     # 工具类
-    'CryptoUtils',
-    'DEFAULT_KEY',
-    'JavdbLogin',
-    'AutoLogin',
-    'Platform',
-    'add_platform_prefix',
-    'get_platform_by_name',
-    'remove_platform_prefix',
-]
+    'CryptoUtils': ('lib.crypto_utils', 'CryptoUtils'),
+    'DEFAULT_KEY': ('lib.crypto_utils', 'DEFAULT_KEY'),
+    'JavdbLogin': ('lib.login', 'JavdbLogin'),
+    'AutoLogin': ('lib.auto_login', 'AutoLogin'),
+    'Platform': ('lib.platform', 'Platform'),
+    'add_platform_prefix': ('lib.platform', 'add_platform_prefix'),
+    'get_platform_by_name': ('lib.platform', 'get_platform_by_name'),
+    'remove_platform_prefix': ('lib.platform', 'remove_platform_prefix'),
+}
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = importlib.import_module(module_name)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'lib' has no attribute {name!r}")

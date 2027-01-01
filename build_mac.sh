@@ -1,16 +1,14 @@
 #!/bin/bash
+set -e
 # 自动化打包脚本 (macOS)
-# 确保安装必要依赖
+# 确保安装全部运行依赖与打包工具
+python3 -m pip install -r requirements.txt
 python3 -m pip install Pillow pyinstaller
 
 # 生成最新图标
 python3 convert_icon.py
 
-# 确保配置文件存在，防止打包时文件缺失报错
-if [ ! -f cookies.json ]; then
-  echo "{}" > cookies.json
-fi
-
+# 确保默认配置文件存在（不打包 cookies.json 以防泄露个人凭证）
 if [ ! -f third_party_config.json ]; then
   echo '{"default_adapter": "javdb", "adapters": {"javdb": {"enabled": true, "domain_index": 0}}}' > third_party_config.json
 fi

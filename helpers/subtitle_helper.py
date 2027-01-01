@@ -1,5 +1,6 @@
 import os
 import shutil
+import tempfile
 from lib.logger import get_logger
 
 log = get_logger(__name__)
@@ -66,20 +67,41 @@ def move_and_rename_subtitles(video_path: str, target_video_path: str, subtitles
         target_sub_path = os.path.join(target_dir, target_sub_name)
         
         if os.path.abspath(sub_path) != os.path.abspath(target_sub_path):
-            # POSIX 上 rename 会静默覆盖，同名目标已存在时跳过以免丢字幕
+            # 区分「同名冲突」与「大小写不敏感文件系统上的仅大小写重命名」
+            same_file_case_change = False
             if os.path.exists(target_sub_path):
-                log.info(f"目标字幕已存在，跳过: {target_sub_path}")
-                continue
+                try:
+                    same_file_case_change = os.path.samefile(sub_path, target_sub_path)
+                except OSError:
+                    same_file_case_change = False
+                if not same_file_case_change:
+                    log.info(f"目标字幕已存在，跳过: {target_sub_path}")
+                    continue
             try:
-                os.rename(sub_path, target_sub_path)
+                if same_file_case_change:
+                    tmp_case = target_sub_path + ".case_tmp"
+                    os.rename(sub_path, tmp_case)
+                    os.rename(tmp_case, target_sub_path)
+                else:
+                    os.rename(sub_path, target_sub_path)
                 moved_subs.append((sub_path, target_sub_path))
             except Exception:
+                tmp_path = None
                 try:
-                    # 降级方案
-                    shutil.copyfile(sub_path, target_sub_path)
+                    # 跨盘降级：先写同目录临时文件再原子替换，失败时清理残件
+                    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=".sub_tmp_")
+                    os.close(fd)
+                    shutil.copyfile(sub_path, tmp_path)
+                    os.replace(tmp_path, target_sub_path)
+                    tmp_path = None
                     os.remove(sub_path)
                     moved_subs.append((sub_path, target_sub_path))
                 except Exception as e:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
                     log.error(f"字幕文件移动重命名失败 {sub_path} -> {target_sub_path}: {e}")
                     
     return moved_subs

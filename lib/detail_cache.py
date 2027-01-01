@@ -7,9 +7,13 @@
 import json
 import os
 import re
+import tempfile
 import time
 
 import config
+from lib.logger import get_logger
+
+log = get_logger(__name__)
 
 CACHE_DIR = config.DATA_DIR / "detail_cache"
 TTL_SECONDS = 7 * 86400  # 7 天：元数据基本不变，磁力/评分允许一周内滞后
@@ -29,21 +33,33 @@ def get(platform: str, code: str):
         if time.time() - path.stat().st_mtime > TTL_SECONDS:
             return None
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception as e:
+        log.warning("读取详情缓存失败 (%s): %s", path, e)
         return None
 
 
 def put(platform: str, code: str, detail: dict):
-    """写入缓存，失败静默（缓存不可用不应影响主流程）。"""
-    if not detail:
+    """原子写入缓存，失败记日志但不阻断主流程。"""
+    if not detail or not isinstance(detail, dict):
         return
+    tmp_path = None
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         path = _cache_path(platform, code)
-        tmp = str(path) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(CACHE_DIR),
+            prefix=path.stem + ".", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
             json.dump(detail, f, ensure_ascii=False)
-        os.replace(tmp, path)
-    except Exception:
-        pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except Exception as e:
+        log.warning("写入详情缓存失败 (%s/%s): %s", platform, code, e)
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass

@@ -114,14 +114,16 @@ class JavdbAdapter(BaseAdapter):
                 "actors": detail.get("actors", []),
                 "actor_refs": detail.get("actor_refs", []),
                 "series": detail.get("series", ""),
+                "maker": detail.get("maker", ""),
+                "rating": detail.get("rating", ""),
                 "magnets": detail.get("magnets", []),
                 "thumbnail_images": detail.get("thumbnail_images", []),
                 "preview_video": detail.get("preview_video", ""),
-                "cover_url": detail.get("thumbnail_images", [""])[0] if detail.get("thumbnail_images") else ""
+                "cover_url": detail.get("cover_url") or (detail.get("thumbnail_images", [""])[0] if detail.get("thumbnail_images") else "")
             }
         except Exception as e:
             log.error(f"获取视频详情失败: {e}")
-            return None
+            raise
     
     def get_video_by_code(self, code: str) -> Optional[Dict[str, Any]]:
         """
@@ -148,14 +150,16 @@ class JavdbAdapter(BaseAdapter):
                 "actors": detail.get("actors", []),
                 "actor_refs": detail.get("actor_refs", []),
                 "series": detail.get("series", ""),
+                "maker": detail.get("maker", ""),
+                "rating": detail.get("rating", ""),
                 "magnets": detail.get("magnets", []),
                 "thumbnail_images": detail.get("thumbnail_images", []),
                 "preview_video": detail.get("preview_video", ""),
-                "cover_url": detail.get("thumbnail_images", [""])[0] if detail.get("thumbnail_images") else ""
+                "cover_url": detail.get("cover_url") or (detail.get("thumbnail_images", [""])[0] if detail.get("thumbnail_images") else "")
             }
         except Exception as e:
             log.error(f"根据番号获取视频失败: {e}")
-            return None
+            raise
     
     def search_actor(self, actor_name: str) -> List[Dict[str, Any]]:
         """
